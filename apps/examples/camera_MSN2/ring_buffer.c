@@ -1,6 +1,7 @@
 #include "ring_buffer.h" 
 #include <string.h> 
-
+/* Definition of the shared console mutex */
+pthread_mutex_t g_console_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct image_chunk_s g_ring_buffer[NUM_CAMERAS][RING_BUF_LEN]; 
 static int g_head[NUM_CAMERAS]; 
 static int g_tail[NUM_CAMERAS]; 
