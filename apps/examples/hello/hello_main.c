@@ -267,6 +267,644 @@
 
 //     return 0;
 // }
+// #include <stdio.h>
+// #include <stdint.h>
+// #include <string.h>
+// #include <unistd.h>
+// #include <fcntl.h>
+// #include <errno.h>
+// #include <termios.h>
+// #include <stdbool.h>
+// #include <pthread.h>
+// #include "ring_buffer.h"
+
+// #define MAX_FRAME_SIZE 16000
+// #define UART4_DEV "/dev/ttyS1"
+
+// static uint8_t  g_frame_buf[NUM_CAMERAS][MAX_FRAME_SIZE];
+// static uint32_t g_frame_len[NUM_CAMERAS];
+
+// static int configure_uart4(const char *dev_path)
+// {
+//     int fd = open(dev_path, O_RDWR | O_NOCTTY | O_NONBLOCK);
+//     if (fd < 0) return -1;
+
+//     struct termios t;
+//     tcgetattr(fd, &t);
+//     cfsetispeed(&t, B115200);
+//     cfsetospeed(&t, B115200);
+//     t.c_cflag = CS8 | CREAD | CLOCAL;
+//     t.c_iflag = 0;
+//     t.c_oflag = 0;
+//     t.c_lflag = 0;
+//     t.c_cc[VMIN] = 0;
+//     t.c_cc[VTIME] = 0;
+//     tcsetattr(fd, TCSANOW, &t);
+
+//     return fd;
+// }
+
+// static int rb_read_locked(int cam, struct image_chunk_s *chunk)
+// {
+//     pthread_mutex_lock(&g_rb_mutex);
+
+//     int ret = rb_read(cam, chunk);
+
+//     pthread_mutex_unlock(&g_rb_mutex);
+
+//     return ret;
+// }
+
+// int hello_main(int argc, char *argv[])
+// {
+//     struct image_chunk_s chunk;
+//     memset(g_frame_len, 0, sizeof(g_frame_len));
+
+//     int uart4_fd = configure_uart4(UART4_DEV);
+
+//     pthread_mutex_lock(&g_console_mutex);
+//     printf("[SUBSCRIBER] Forwarding full frame JPEG data to UART4 and UART2...\n");
+//     fflush(stdout);
+//     pthread_mutex_unlock(&g_console_mutex);
+
+//     bool cam_finished[NUM_CAMERAS] = {false};
+//     int cameras_completed = 0;
+
+//     while (cameras_completed < NUM_CAMERAS)
+//     {
+//         for (int cam = 0; cam < NUM_CAMERAS; cam++)
+//         {
+//             if (cam_finished[cam]) continue;
+
+//             //while (rb_read(cam, &chunk) == 0)
+//             while (rb_read_locked(cam, &chunk) == 0)
+//             {
+//                 int cam_id = cam + 1;
+
+//                 if (chunk.is_meta)
+//                 {
+//                     g_frame_len[cam] = 0;
+
+//                     pthread_mutex_lock(&g_console_mutex);
+//                     printf("[CAM %d META] %.*s\n", cam_id, chunk.len, chunk.data);
+//                     fflush(stdout);
+//                     pthread_mutex_unlock(&g_console_mutex);
+
+//                     if (uart4_fd >= 0) {
+//                         ssize_t w = 0;
+//                         while (w < chunk.len) {
+//                             ssize_t ret = write(uart4_fd, &chunk.data[w], chunk.len - w);
+//                             if (ret > 0) w += ret;
+//                             else usleep(1000);
+//                         }
+//                     }
+//                     continue;
+//                 }
+
+//                 if (g_frame_len[cam] + chunk.len <= MAX_FRAME_SIZE)
+//                 {
+//                     memcpy(&g_frame_buf[cam][g_frame_len[cam]], chunk.data, chunk.len);
+//                     g_frame_len[cam] += chunk.len;
+//                 }
+
+//                 if (chunk.is_last)
+//                 {
+//                     /* 1. Transmit frame buffer to UART4 reliably */
+//                     if (uart4_fd >= 0)
+//                     {
+//                         ssize_t total_written = 0;
+//                         while (total_written < g_frame_len[cam])
+//                         {
+//                             ssize_t ret = write(uart4_fd, &g_frame_buf[cam][total_written], g_frame_len[cam] - total_written);
+//                             if (ret > 0)
+//                             {
+//                                 total_written += ret;
+//                             }
+//                             else if (ret < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+//                             {
+//                                 usleep(1000);
+//                             }
+//                         }
+
+//                         /* 2. Check if this is the final camera image and append 4x FFD9 */
+//                         if (cameras_completed + 1 == NUM_CAMERAS)
+//                         {
+//                             uint8_t extra_eoi[] = {0xFF, 0xD9, 0xFF, 0xD9, 0xFF, 0xD9, 0xFF, 0xD9};
+//                             write(uart4_fd, extra_eoi, sizeof(extra_eoi));
+//                         }
+//                     }
+
+//                     /* 3. Print Hex Dump atomically under console mutex */
+//                     pthread_mutex_lock(&g_console_mutex);
+
+//                     printf("[CAM %d FULL JPEG] Reassembled %lu Bytes -> Transmitting to UART4 and UART2...\n",
+//                            cam_id, (unsigned long)g_frame_len[cam]);
+//                     printf("[CAM %d HEX DUMP START]\n", cam_id);
+//                     for (uint32_t i = 0; i < g_frame_len[cam]; i++)
+//                     {
+//                         printf("%02X", g_frame_buf[cam][i]);
+//                     }
+//                     printf("\n[CAM %d HEX DUMP END]\n\n", cam_id);
+//                     fflush(stdout);
+
+//                     pthread_mutex_unlock(&g_console_mutex);
+
+//                     g_frame_len[cam] = 0;
+//                     cam_finished[cam] = true;
+//                     cameras_completed++;
+//                     break;
+//                 }
+//             }
+//         }
+//         usleep(10000);
+//     }
+
+//     if (uart4_fd >= 0) close(uart4_fd);
+
+//     pthread_mutex_lock(&g_console_mutex);
+//     printf("[SUBSCRIBER] All cameras processed. Exiting cleanly.\n");
+//     fflush(stdout);
+//     pthread_mutex_unlock(&g_console_mutex);
+
+//     return 0;
+// }  This is the latest of the hello_main code 9999
+// #include <stdio.h>
+// #include <stdint.h>
+// #include <string.h>
+// #include <unistd.h>
+// #include <fcntl.h>
+// #include <errno.h>
+// #include <termios.h>
+// #include <stdbool.h>
+// #include <pthread.h>
+// #include "ring_buffer.h"
+
+// #define MAX_FRAME_SIZE 16000
+// #define UART4_DEV "/dev/ttyS2"
+
+// static uint8_t  g_frame_buf[NUM_CAMERAS][MAX_FRAME_SIZE];
+// static uint32_t g_frame_len[NUM_CAMERAS];
+
+// static int configure_uart4(const char *dev_path)
+// {
+//     int fd = open(dev_path, O_RDWR | O_NOCTTY | O_NONBLOCK);
+//     if (fd < 0)
+//     {
+//         return -1;
+//     }
+
+//     struct termios t;
+//     tcgetattr(fd, &t);
+//     cfsetispeed(&t, B115200);
+//     cfsetospeed(&t, B115200);
+//     t.c_cflag     = CS8 | CREAD | CLOCAL;
+//     t.c_iflag     = 0;
+//     t.c_oflag     = 0;
+//     t.c_lflag     = 0;
+//     t.c_cc[VMIN]  = 0;
+//     t.c_cc[VTIME] = 0;
+//     tcsetattr(fd, TCSANOW, &t);
+
+//     return fd;
+// }
+
+// static void uart4_write_all(int fd, const void *buf, size_t len)
+// {
+//     if (fd < 0 || len == 0)
+//     {
+//         return;
+//     }
+
+//     const uint8_t *p = (const uint8_t *)buf;
+//     size_t sent = 0;
+
+//     while (sent < len)
+//     {
+//         ssize_t ret = write(fd, p + sent, len - sent);
+//         if (ret > 0)
+//         {
+//             sent += (size_t)ret;
+//         }
+//         else if (ret < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+//         {
+//             usleep(1000);
+//         }
+//         else
+//         {
+//             break;
+//         }
+//     }
+// }
+
+// static void uart4_send_hex(int fd, const uint8_t *data, uint32_t len)
+// {
+//     if (fd < 0 || len == 0)
+//     {
+//         return;
+//     }
+
+//     static const char hex_chars[] = "0123456789ABCDEF";
+//     char tx_chunk[512];
+//     size_t idx = 0;
+
+//     for (uint32_t i = 0; i < len; i++)
+//     {
+//         tx_chunk[idx++] = hex_chars[(data[i] >> 4) & 0x0F];
+//         tx_chunk[idx++] = hex_chars[data[i] & 0x0F];
+
+//         if (idx == sizeof(tx_chunk))
+//         {
+//             uart4_write_all(fd, tx_chunk, idx);
+//             idx = 0;
+//         }
+//     }
+
+//     if (idx > 0)
+//     {
+//         uart4_write_all(fd, tx_chunk, idx);
+//     }
+// }
+
+// static int rb_read_locked(int cam, struct image_chunk_s *chunk)
+// {
+//     pthread_mutex_lock(&g_rb_mutex);
+//     int ret = rb_read(cam, chunk);
+//     pthread_mutex_unlock(&g_rb_mutex);
+//     return ret;
+// }
+
+// int hello_main(int argc, char *argv[])
+// {
+//     struct image_chunk_s chunk;
+//     memset(g_frame_len, 0, sizeof(g_frame_len));
+
+//     int uart4_fd = configure_uart4(UART4_DEV);
+
+//     pthread_mutex_lock(&g_console_mutex);
+//     printf("[SUBSCRIBER] Forwarding ASCII hex JPEG data to UART4 and UART2...\n");
+//     fflush(stdout);
+//     pthread_mutex_unlock(&g_console_mutex);
+
+//     bool cam_finished[NUM_CAMERAS] = {false};
+//     int cameras_completed = 0;
+
+//     while (cameras_completed < NUM_CAMERAS)
+//     {
+//         for (int cam = 0; cam < NUM_CAMERAS; cam++)
+//         {
+//             if (cam_finished[cam])
+//             {
+//                 continue;
+//             }
+
+//             while (rb_read_locked(cam, &chunk) == 0)
+//             {
+//                 int cam_id = cam + 1;
+
+//                 if (chunk.is_meta)
+//                 {
+//                     g_frame_len[cam] = 0;
+
+//                     pthread_mutex_lock(&g_console_mutex);
+//                     printf("[CAM %d META] %.*s\n", cam_id, chunk.len, chunk.data);
+//                     fflush(stdout);
+//                     pthread_mutex_unlock(&g_console_mutex);
+//                     continue;
+//                 }
+
+//                 if (g_frame_len[cam] + chunk.len <= MAX_FRAME_SIZE)
+//                 {
+//                     memcpy(&g_frame_buf[cam][g_frame_len[cam]], chunk.data, chunk.len);
+//                     g_frame_len[cam] += chunk.len;
+//                 }
+
+//                 if (chunk.is_last)
+//                 {
+//                     cam_finished[cam] = true;
+//                     cameras_completed++;
+//                     break;
+//                 }
+//             }
+//         }
+//         usleep(10000);
+//     }
+
+//     /* Brief pause so camera_worker_thread finishes its final READY log */
+//     usleep(50000);
+
+//     for (int cam = 0; cam < NUM_CAMERAS; cam++)
+//     {
+//         int cam_id = cam + 1;
+
+//         /* Wait 5 seconds after CAM 1 finishes before sending CAM 2 */
+//         if (cam > 0)
+//         {
+//             pthread_mutex_lock(&g_console_mutex);
+//             printf("[SUBSCRIBER] Waiting 5 seconds before transmitting CAM %d...\n", cam_id);
+//             fflush(stdout);
+//             pthread_mutex_unlock(&g_console_mutex);
+
+//             sleep(5);
+//         }
+
+//         /* 1. Send ONLY ASCII hex payload out through UART4 */
+//         uart4_send_hex(uart4_fd, g_frame_buf[cam], g_frame_len[cam]);
+
+//         /* 2. After the last camera, send 5x FFD9 marker to UART4 */
+//         if (cam + 1 == NUM_CAMERAS)
+//         {
+//             const char *five_eoi = "FFD9FFD9FFD9FFD9FFD9";
+//             uart4_write_all(uart4_fd, five_eoi, strlen(five_eoi));
+//         }
+
+//         if (uart4_fd >= 0)
+//         {
+//             tcdrain(uart4_fd);
+//         }
+
+//         /* 3. Print debug summary + hex dump to UART2 console */
+//         pthread_mutex_lock(&g_console_mutex);
+//         printf("[CAM %d FULL JPEG] Reassembled %lu Bytes -> Transmitting hex to UART4 and UART2...\n",
+//                cam_id, (unsigned long)g_frame_len[cam]);
+//         printf("[CAM %d HEX DUMP START]\n", cam_id);
+//         for (uint32_t i = 0; i < g_frame_len[cam]; i++)
+//         {
+//             printf("%02X", g_frame_buf[cam][i]);
+//         }
+//         printf("\n[CAM %d HEX DUMP END]\n\n", cam_id);
+//         fflush(stdout);
+//         pthread_mutex_unlock(&g_console_mutex);
+//     }
+
+//     if (uart4_fd >= 0)
+//     {
+//         close(uart4_fd);
+//     }
+
+//     pthread_mutex_lock(&g_console_mutex);
+//     printf("[SUBSCRIBER] All cameras processed. Exiting cleanly.\n");
+//     fflush(stdout);
+//     pthread_mutex_unlock(&g_console_mutex);
+
+//     return 0;
+// } Prototype 1
+
+// #include <stdio.h>
+// #include <stdint.h>
+// #include <string.h>
+// #include <unistd.h>
+// #include <fcntl.h>
+// #include <errno.h>
+// #include <termios.h>
+// #include <stdbool.h>
+// #include <pthread.h>
+// #include "ring_buffer.h"
+
+// #define MAX_FRAME_SIZE 16000
+// #define UART4_DEV      "/dev/ttyS2"
+// #define USART6_DEV     "/dev/ttyS3"
+
+// static uint8_t  g_frame_buf[NUM_CAMERAS][MAX_FRAME_SIZE];
+// static uint32_t g_frame_len[NUM_CAMERAS];
+
+// static int configure_uart(const char *dev_path)
+// {
+//     int fd = open(dev_path, O_RDWR | O_NOCTTY | O_NONBLOCK);
+//     if (fd < 0)
+//     {
+//         return -1;
+//     }
+
+//     struct termios t;
+//     tcgetattr(fd, &t);
+//     cfsetispeed(&t, B115200);
+//     cfsetospeed(&t, B115200);
+//     t.c_cflag     = CS8 | CREAD | CLOCAL;
+//     t.c_iflag     = 0;
+//     t.c_oflag     = 0;
+//     t.c_lflag     = 0;
+//     t.c_cc[VMIN]  = 0;
+//     t.c_cc[VTIME] = 0;
+//     tcsetattr(fd, TCSANOW, &t);
+
+//     return fd;
+// }
+
+// static void uart_write_all(int fd, const void *buf, size_t len)
+// {
+//     if (fd < 0 || len == 0)
+//     {
+//         return;
+//     }
+
+//     const uint8_t *p = (const uint8_t *)buf;
+//     size_t sent = 0;
+
+//     while (sent < len)
+//     {
+//         ssize_t ret = write(fd, p + sent, len - sent);
+//         if (ret > 0)
+//         {
+//             sent += (size_t)ret;
+//         }
+//         else if (ret < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+//         {
+//             usleep(1000);
+//         }
+//         else
+//         {
+//             break;
+//         }
+//     }
+// }
+
+// static void uarts_send_hex(int fd4, int fd6, const uint8_t *data, uint32_t len)
+// {
+//     if ((fd4 < 0 && fd6 < 0) || len == 0)
+//     {
+//         return;
+//     }
+
+//     static const char hex_chars[] = "0123456789ABCDEF";
+//     char tx_chunk[512];
+//     size_t idx = 0;
+
+//     for (uint32_t i = 0; i < len; i++)
+//     {
+//         tx_chunk[idx++] = hex_chars[(data[i] >> 4) & 0x0F];
+//         tx_chunk[idx++] = hex_chars[data[i] & 0x0F];
+
+//         if (idx == sizeof(tx_chunk))
+//         {
+//             // uart_write_all(STDOUT_FILENO, tx_chunk, idx);   // <--- ADDED (UART2)
+//             uart_write_all(fd4, tx_chunk, idx);
+//             uart_write_all(fd6, tx_chunk, idx);
+//             idx = 0;
+//         }
+//     }
+
+//     if (idx > 0)
+//     {
+//         // uart_write_all(STDOUT_FILENO, tx_chunk, idx);       // <--- ADDED (UART2)
+//         uart_write_all(fd4, tx_chunk, idx);
+//         uart_write_all(fd6, tx_chunk, idx);
+//     }
+// }
+
+// static int rb_read_locked(int cam, struct image_chunk_s *chunk)
+// {
+//     pthread_mutex_lock(&g_rb_mutex);
+//     int ret = rb_read(cam, chunk);
+//     pthread_mutex_unlock(&g_rb_mutex);
+//     return ret;
+// }
+
+// int hello_main(int argc, char *argv[])
+// {
+//     struct image_chunk_s chunk;
+//     memset(g_frame_len, 0, sizeof(g_frame_len));
+
+//     int uart4_fd  = configure_uart(UART4_DEV);
+//     int usart6_fd = configure_uart(USART6_DEV);
+
+//     pthread_mutex_lock(&g_console_mutex);
+//     printf("[SUBSCRIBER] Forwarding ASCII hex JPEG data to UART4 (/dev/ttyS2), USART6 (/dev/ttyS3), and UART2...\n");
+//     fflush(stdout);
+//     pthread_mutex_unlock(&g_console_mutex);
+
+//     bool cam_finished[NUM_CAMERAS] = {false};
+//     int cameras_completed = 0;
+
+//     while (cameras_completed < NUM_CAMERAS)
+//     {
+//         for (int cam = 0; cam < NUM_CAMERAS; cam++)
+//         {
+//             if (cam_finished[cam])
+//             {
+//                 continue;
+//             }
+
+//             while (rb_read_locked(cam, &chunk) == 0)
+//             {
+//                 int cam_id = cam + 1;
+
+//                 if (chunk.is_meta)
+//                 {
+//                     g_frame_len[cam] = 0;
+
+//                     pthread_mutex_lock(&g_console_mutex);
+//                     printf("[CAM %d META] %.*s\n", cam_id, chunk.len, chunk.data);
+//                     fflush(stdout);
+//                     pthread_mutex_unlock(&g_console_mutex);
+//                     continue;
+//                 }
+
+//                 if (g_frame_len[cam] + chunk.len <= MAX_FRAME_SIZE)
+//                 {
+//                     memcpy(&g_frame_buf[cam][g_frame_len[cam]], chunk.data, chunk.len);
+//                     g_frame_len[cam] += chunk.len;
+//                 }
+
+//                 if (chunk.is_last)
+//                 {
+//                     cam_finished[cam] = true;
+//                     cameras_completed++;
+//                     break;
+//                 }
+//             }
+//         }
+//         usleep(10000);
+//     }
+
+//     /* Brief pause so camera_worker_thread finishes its final READY log */
+//     // usleep(50000);
+
+//     // for (int cam = 0; cam < NUM_CAMERAS; cam++)
+//     // {
+//     //     int cam_id = cam + 1;
+
+//     //     // /* Wait 5 seconds after CAM 1 finishes before sending CAM 2 */
+//     //     // if (cam > 0)
+//     //     // {
+//     //     //     pthread_mutex_lock(&g_console_mutex);
+//     //     //     printf("[SUBSCRIBER] Waiting 5 seconds before transmitting CAM %d...\n", cam_id);
+//     //     //     fflush(stdout);
+//     //     //     pthread_mutex_unlock(&g_console_mutex);
+
+//     //     //     sleep(5);
+//     //     // }
+
+//     //     /* 1. Send ASCII hex payload out through BOTH UART4 and USART6 */
+//     //     uarts_send_hex(uart4_fd, usart6_fd, g_frame_buf[cam], g_frame_len[cam]);
+
+//     //     /* 2. After the last camera, send 5x FFD9 marker to BOTH UART4 and USART6 */
+//     //     if (cam + 1 == NUM_CAMERAS)
+//     //     {
+//     //         const char *five_eoi = "FFD9FFD9FFD9FFD9FFD9";
+//     //         uart_write_all(uart4_fd, five_eoi, strlen(five_eoi));
+//     //         uart_write_all(usart6_fd, five_eoi, strlen(five_eoi));
+//     //     }
+
+//     //     if (uart4_fd >= 0)  tcdrain(uart4_fd);
+//     //     if (usart6_fd >= 0) tcdrain(usart6_fd);
+//     //     tcdrain(STDOUT_FILENO);                                        // <--- ADD THIS
+
+//     //     /* 3. Print debug summary + hex dump to UART2 console */
+//     //     pthread_mutex_lock(&g_console_mutex);
+//     //     printf("[CAM %d FULL JPEG] Reassembled %lu Bytes -> Transmitting hex to UART4, USART6, and UART2...\n",
+//     //            cam_id, (unsigned long)g_frame_len[cam]);
+//     //     printf("[CAM %d HEX DUMP START]\n", cam_id);
+//     //     for (uint32_t i = 0; i < g_frame_len[cam]; i++)
+//     //     {
+//     //         printf("%02X", g_frame_buf[cam][i]);
+//     //     }
+//     //     printf("\n[CAM %d HEX DUMP END]\n\n", cam_id);
+//     //     fflush(stdout);
+//     //     pthread_mutex_unlock(&g_console_mutex);
+//     // }
+//     /* 1. Send ASCII hex + 5x FFD9 out through UART4 and USART6 back-to-back */
+//     for (int cam = 0; cam < NUM_CAMERAS; cam++)
+//     {
+//         uarts_send_hex(uart4_fd, usart6_fd, g_frame_buf[cam], g_frame_len[cam]);
+
+//         if (cam + 1 == NUM_CAMERAS)
+//         {
+//             const char *five_eoi = "FFD9FFD9FFD9FFD9FFD9";
+//             uart_write_all(uart4_fd, five_eoi, strlen(five_eoi));
+//             uart_write_all(usart6_fd, five_eoi, strlen(five_eoi));
+//         }
+//     }
+
+//     if (uart4_fd >= 0)  tcdrain(uart4_fd);
+//     if (usart6_fd >= 0) tcdrain(usart6_fd);
+
+//     /* 2. Your exact original UART2 debug print (runs right after UART4 & USART6 finish) */
+//     for (int cam = 0; cam < NUM_CAMERAS; cam++)
+//     {
+//         int cam_id = cam + 1;
+//         pthread_mutex_lock(&g_console_mutex);
+//         printf("[CAM %d FULL JPEG] Reassembled %lu Bytes -> Transmitting hex to UART4, USART6, and UART2...\n",
+//                cam_id, (unsigned long)g_frame_len[cam]);
+//         printf("[CAM %d HEX DUMP START]\n", cam_id);
+//         for (uint32_t i = 0; i < g_frame_len[cam]; i++)
+//         {
+//             printf("%02X", g_frame_buf[cam][i]);
+//         }
+//         printf("\n[CAM %d HEX DUMP END]\n\n", cam_id);
+//         fflush(stdout);
+//         pthread_mutex_unlock(&g_console_mutex);
+//     }
+
+//     if (uart4_fd >= 0)  close(uart4_fd);
+//     if (usart6_fd >= 0) close(usart6_fd);
+
+//     pthread_mutex_lock(&g_console_mutex);
+//     printf("[SUBSCRIBER] All cameras processed. Exiting cleanly.\n");
+//     fflush(stdout);
+//     pthread_mutex_unlock(&g_console_mutex);
+
+//     return 0;
+// } Prototype 2
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
@@ -275,43 +913,88 @@
 #include <errno.h>
 #include <termios.h>
 #include <stdbool.h>
+#include <pthread.h>
 #include "ring_buffer.h"
 
 #define MAX_FRAME_SIZE 16000
-#define UART4_DEV "/dev/ttyS1"
+#define UART4_DEV      "/dev/ttyS2"
+#define USART6_DEV     "/dev/ttyS3"
 
 static uint8_t  g_frame_buf[NUM_CAMERAS][MAX_FRAME_SIZE];
 static uint32_t g_frame_len[NUM_CAMERAS];
 
-static int configure_uart4(const char *dev_path)
+static int configure_uart(const char *dev_path)
 {
     int fd = open(dev_path, O_RDWR | O_NOCTTY | O_NONBLOCK);
-    if (fd < 0) return -1;
+    if (fd < 0)
+    {
+        return -1;
+    }
 
     struct termios t;
     tcgetattr(fd, &t);
     cfsetispeed(&t, B115200);
     cfsetospeed(&t, B115200);
-    t.c_cflag = CS8 | CREAD | CLOCAL;
-    t.c_iflag = 0;
-    t.c_oflag = 0;
-    t.c_lflag = 0;
-    t.c_cc[VMIN] = 0;
+    t.c_cflag     = CS8 | CREAD | CLOCAL;
+    t.c_iflag     = 0;
+    t.c_oflag     = 0;
+    t.c_lflag     = 0;
+    t.c_cc[VMIN]  = 0;
     t.c_cc[VTIME] = 0;
     tcsetattr(fd, TCSANOW, &t);
 
     return fd;
 }
 
+static void uart_write_all(int fd, const void *buf, size_t len)
+{
+    if (fd < 0 || len == 0)
+    {
+        return;
+    }
+
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t sent = 0;
+
+    while (sent < len)
+    {
+        ssize_t ret = write(fd, p + sent, len - sent);
+        if (ret > 0)
+        {
+            sent += (size_t)ret;
+        }
+        else if (ret < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+        {
+            usleep(1000);
+        }
+        else
+        {
+            break;
+        }
+    }
+}
+
+static int rb_read_locked(int cam, struct image_chunk_s *chunk)
+{
+    pthread_mutex_lock(&g_rb_mutex);
+    int ret = rb_read(cam, chunk);
+    pthread_mutex_unlock(&g_rb_mutex);
+    return ret;
+}
+
 int hello_main(int argc, char *argv[])
 {
+    (void)argc;
+    (void)argv;
+
     struct image_chunk_s chunk;
     memset(g_frame_len, 0, sizeof(g_frame_len));
 
-    int uart4_fd = configure_uart4(UART4_DEV);
+    int uart4_fd  = configure_uart(UART4_DEV);
+    int usart6_fd = configure_uart(USART6_DEV);
 
     pthread_mutex_lock(&g_console_mutex);
-    printf("[SUBSCRIBER] Forwarding full frame JPEG data to UART4 and UART2...\n");
+    printf("[SUBSCRIBER] Forwarding RAW binary JPEG data to UART4 (/dev/ttyS2) and USART6 (/dev/ttyS3)...\n");
     fflush(stdout);
     pthread_mutex_unlock(&g_console_mutex);
 
@@ -322,9 +1005,12 @@ int hello_main(int argc, char *argv[])
     {
         for (int cam = 0; cam < NUM_CAMERAS; cam++)
         {
-            if (cam_finished[cam]) continue;
+            if (cam_finished[cam])
+            {
+                continue;
+            }
 
-            while (rb_read(cam, &chunk) == 0)
+            while (rb_read_locked(cam, &chunk) == 0)
             {
                 int cam_id = cam + 1;
 
@@ -336,15 +1022,6 @@ int hello_main(int argc, char *argv[])
                     printf("[CAM %d META] %.*s\n", cam_id, chunk.len, chunk.data);
                     fflush(stdout);
                     pthread_mutex_unlock(&g_console_mutex);
-
-                    if (uart4_fd >= 0) {
-                        ssize_t w = 0;
-                        while (w < chunk.len) {
-                            ssize_t ret = write(uart4_fd, &chunk.data[w], chunk.len - w);
-                            if (ret > 0) w += ret;
-                            else usleep(1000);
-                        }
-                    }
                     continue;
                 }
 
@@ -356,40 +1033,6 @@ int hello_main(int argc, char *argv[])
 
                 if (chunk.is_last)
                 {
-                    /* 1. Transmit to UART4 reliably */
-                    if (uart4_fd >= 0)
-                    {
-                        ssize_t total_written = 0;
-                        while (total_written < g_frame_len[cam])
-                        {
-                            ssize_t ret = write(uart4_fd, &g_frame_buf[cam][total_written], g_frame_len[cam] - total_written);
-                            if (ret > 0)
-                            {
-                                total_written += ret;
-                            }
-                            else if (ret < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
-                            {
-                                usleep(1000);
-                            }
-                        }
-                    }
-
-                    /* 2. Print Hex Dump atomically under console mutex */
-                    pthread_mutex_lock(&g_console_mutex);
-
-                    printf("[CAM %d FULL JPEG] Reassembled %lu Bytes -> Transmitting to UART4 and UART2...\n",
-                           cam_id, g_frame_len[cam]);
-                    printf("[CAM %d HEX DUMP START]\n", cam_id);
-                    for (uint32_t i = 0; i < g_frame_len[cam]; i++)
-                    {
-                        printf("%02X", g_frame_buf[cam][i]);
-                    }
-                    printf("\n[CAM %d HEX DUMP END]\n\n", cam_id);
-                    fflush(stdout);
-
-                    pthread_mutex_unlock(&g_console_mutex);
-
-                    g_frame_len[cam] = 0;
                     cam_finished[cam] = true;
                     cameras_completed++;
                     break;
@@ -399,7 +1042,45 @@ int hello_main(int argc, char *argv[])
         usleep(10000);
     }
 
-    if (uart4_fd >= 0) close(uart4_fd);
+    /* 1. Send RAW BINARY JPEG bytes directly to UART4 and USART6 (no ASCII conversion) */
+    for (int cam = 0; cam < NUM_CAMERAS; cam++)
+    {
+        uart_write_all(uart4_fd,  g_frame_buf[cam], g_frame_len[cam]);
+        uart_write_all(usart6_fd, g_frame_buf[cam], g_frame_len[cam]);
+
+        /* Raw binary 5x EOI marker (0xFF 0xD9 x5) after the final camera */
+        if (cam + 1 == NUM_CAMERAS)
+        {
+            static const uint8_t five_eoi_raw[10] = {
+                0xFF, 0xD9, 0xFF, 0xD9, 0xFF, 0xD9, 0xFF, 0xD9, 0xFF, 0xD9
+            };
+            uart_write_all(uart4_fd,  five_eoi_raw, sizeof(five_eoi_raw));
+            uart_write_all(usart6_fd, five_eoi_raw, sizeof(five_eoi_raw));
+        }
+    }
+
+    if (uart4_fd >= 0)  tcdrain(uart4_fd);
+    if (usart6_fd >= 0) tcdrain(usart6_fd);
+
+    /* 2. UART2 debug console hex dump (for Script Communicator / terminal inspection) */
+    for (int cam = 0; cam < NUM_CAMERAS; cam++)
+    {
+        int cam_id = cam + 1;
+        pthread_mutex_lock(&g_console_mutex);
+        printf("[CAM %d FULL JPEG] Reassembled %lu Bytes -> Transmitted raw binary to UART4 & USART6\n",
+               cam_id, (unsigned long)g_frame_len[cam]);
+        printf("[CAM %d HEX DUMP START]\n", cam_id);
+        for (uint32_t i = 0; i < g_frame_len[cam]; i++)
+        {
+            printf("%02X", g_frame_buf[cam][i]);
+        }
+        printf("\n[CAM %d HEX DUMP END]\n\n", cam_id);
+        fflush(stdout);
+        pthread_mutex_unlock(&g_console_mutex);
+    }
+
+    if (uart4_fd >= 0)  close(uart4_fd);
+    if (usart6_fd >= 0) close(usart6_fd);
 
     pthread_mutex_lock(&g_console_mutex);
     printf("[SUBSCRIBER] All cameras processed. Exiting cleanly.\n");

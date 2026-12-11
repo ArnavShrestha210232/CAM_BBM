@@ -32,4 +32,7 @@ MODULE = $(CONFIG_EXAMPLES_CAMERA_MSN2)
 MAINSRC = camera_MSN2.c
 CSRCS = camera_status_uorb.c
 
+CFLAGS += -I$(TOPDIR)/arch/arm/src/stm32 -I$(TOPDIR)/arch/arm/src/common -I$(TOPDIR)/arch/arm/src/armv7-m
+CFLAGS += ${INCDIR_PREFIX}$(TOPDIR)$(DELIM)arch$(DELIM)arm$(DELIM)src$(DELIM)stm32
+CFLAGS += ${INCDIR_PREFIX}$(TOPDIR)$(DELIM)arch$(DELIM)arm$(DELIM)src$(DELIM)common
 include $(APPDIR)/Application.mk

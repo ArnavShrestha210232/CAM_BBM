@@ -80,6 +80,8 @@
 #ifdef CONFIG_SENSORS_L3GD20
 #include "stm32_l3gd20.h"
 #endif
+/* Declare launcher task entry point */
+extern int launcher_main(int argc, char *argv[]);
 
 /****************************************************************************
  * Public Functions
@@ -456,6 +458,19 @@ int stm32_bringup(void)
     }
 #endif
 
+/* Auto-start launcher daemon on system boot */
+  char *launcher_argv[] = { "launcher", NULL };
+  int pid = task_create("launcher", 100, 4096, launcher_main, launcher_argv);
+  if (pid < 0)
+    {
+      syslog(LOG_ERR, "ERROR: Failed to auto-start launcher daemon: %d\n", errno);
+    }
+  else
+    {
+      syslog(LOG_INFO, "Auto-started launcher daemon (PID %d)\n", pid);
+    }
+
+    
   UNUSED(ret);
   return OK;
 }

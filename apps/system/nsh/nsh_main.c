@@ -47,6 +47,7 @@
  *   current console device.
  *
  ****************************************************************************/
+//extern int launcher_main(int argc, char *argv[]);
 
 int main(int argc, FAR char *argv[])
 {
@@ -67,6 +68,8 @@ int main(int argc, FAR char *argv[])
   /* Initialize the NSH library */
 
   nsh_initialize();
+  /* Automatically spawn the launcher background task on boot */
+  //task_create("launcher", 100, 4096, launcher_main, NULL);
 
 #ifdef CONFIG_NSH_CONSOLE
   /* If the serial console front end is selected, run it on this thread */

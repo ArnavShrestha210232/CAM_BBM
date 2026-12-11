@@ -41,6 +41,7 @@ struct image_chunk_s {
 
 /* Global mutex shared across all tasks to lock stdout and stderr */
 extern pthread_mutex_t g_console_mutex;
+extern pthread_mutex_t g_rb_mutex;
 
 void rb_init(void);
 int rb_write(int cam_index, const struct image_chunk_s *chunk);

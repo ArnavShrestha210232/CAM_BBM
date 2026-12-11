@@ -4,10 +4,10 @@
 #
 
 config EXAMPLES_HELLO
-	tristate "\"Hello, World!\" example"
+	tristate "\"Hello, Worlddin!\" example"
 	default n
 	---help---
-		Enable the \"Hello, World!\" example
+		Enable the \"Hello, Worlddin!\" example
 
 if EXAMPLES_HELLO
 
