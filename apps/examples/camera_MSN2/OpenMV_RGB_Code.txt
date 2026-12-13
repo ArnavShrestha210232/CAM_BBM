@@ -1,0 +1,89 @@
+import sensor, image, time, struct, pyb, ml
+from pyb import UART
+
+# led_green = pyb.LED(2)
+# led_blue  = pyb.LED(3)
+
+# for _ in range(3):
+#     led_green.on()
+#     time.sleep_ms(150)
+#     led_green.off()
+#     time.sleep_ms(150)
+
+uart_f4  = UART(4, 115200, timeout_char=1000)
+uart_dbg = UART(2, 115200, timeout_char=1000)
+
+CMD_HANDSHAKE = 0x01
+CMD_CAPTURE   = 0x02
+ACK_BYTE      = b'\xAA'
+CAM_TAG       = "RGB"
+
+labels = ["blurry", "clear", "cloudy", "overexposed", "underexposed"]
+MODEL_PATH = "image_quality_classifier_openmv.tflite"
+
+sensor.reset()
+sensor.set_pixformat(sensor.RGB565)
+sensor.set_framesize(sensor.QVGA)
+sensor.skip_frames(time=2000)
+
+model = ml.Model(MODEL_PATH, load_to_fb=True)
+
+# Clear any startup noise on UART(4)
+while uart_f4.any():
+    uart_f4.read()
+
+# led_green.on()
+uart_dbg.write("\r\n[RGB H7] Ready on UART(4).\r\n")
+
+while True:
+    if uart_f4.any():
+        cmd = uart_f4.read(1)
+        if not cmd:
+            continue
+
+        b = cmd[0]
+
+        if b == CMD_HANDSHAKE:
+            # Drain any duplicate 0x01 retry bytes before sending single ACK
+            while uart_f4.any():
+                uart_f4.read()
+            # led_blue.toggle()
+            uart_f4.write(ACK_BYTE)
+            uart_dbg.write("[RGB UART4] Handshake OK\r\n")
+
+        elif b == CMD_CAPTURE:
+            # led_blue.on()
+            uart_f4.write(ACK_BYTE)
+
+            # Capture uncompressed RGB565 frame first so ml.Model can run on it
+            raw_img = sensor.snapshot()
+            predictions = model.predict([raw_img])[0].flatten().tolist()
+            best_index = predictions.index(max(predictions))
+            predicted_class = labels[best_index]
+            confidence = predictions[best_index] * 100.0
+
+            uart_dbg.write("[AI] {} ({:.2f}%)\r\n".format(predicted_class, confidence))
+
+            # Compress the same frame to JPEG (keep quality fallback loop intact)
+            quality = 60
+            img = raw_img.compress(quality=quality)
+            payload = bytes(img.bytearray())
+            while len(payload) > 15500 and quality > 20:
+                quality -= 10
+                img = raw_img.compress(quality=quality)
+                payload = bytes(img.bytearray())
+
+            img_size = len(payload)
+            meta = "{}_QVGA_Q{}_AI:{}_{:.1f}%".format(
+                CAM_TAG, quality, predicted_class, confidence
+            ).encode("utf-8")
+            meta_len = len(meta)
+
+            header = struct.pack("<IH", img_size, meta_len) + meta
+            uart_f4.write(header)
+            uart_f4.write(payload)
+
+            # led_blue.off()
+            uart_dbg.write("[RGB CAPTURE] Sent {} B JPEG | AI: {} ({:.1f}%)\r\n".format(
+                img_size, predicted_class, confidence
+            ))

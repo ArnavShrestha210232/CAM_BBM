@@ -1352,6 +1352,4220 @@
 //   sem_destroy(&g_subscriber_done_sem);
 //   return 0;
 // } the code above is the latest working code 99999999'
+// #include <nuttx/config.h>
+// #include <stdio.h>
+// #include <stdarg.h>
+// #include <stdint.h>
+// #include <stdlib.h>
+// #include <stdbool.h>
+// #include <string.h>
+// #include <unistd.h>
+// #include <fcntl.h>
+// #include <errno.h>
+// #include <termios.h>
+// #include <pthread.h>
+// #include <poll.h>
+// #include <nuttx/arch.h>
+// #include "ring_buffer.h"
+// #include <arch/board/board.h>
+// #include "stm32_gpio.h"
+
+// extern int stm32_configgpio(uint32_t cfgset);
+// extern void stm32_gpiowrite(uint32_t pinset, bool value);
+// extern bool stm32_gpioread(uint32_t pinset);
+
+// #define CMD_HANDSHAKE 0x01
+// #define CMD_CAPTURE   0x02
+// #define ACK_BYTE      0xAA
+
+// #define IMG_BUF_SIZE  (16000u)
+// #define META_BUF_SIZE (128u)
+
+// #define HANDSHAKE_TRIES 5
+// #define HANDSHAKE_POLLS 20
+// #define ACK_POLLS       300
+// #define ACK_POLL_US     10000
+// #define SIZE_POLLS      300
+// #define SIZE_POLL_US    10000
+
+// typedef struct
+// {
+//   int camera_id;
+//   const char *uart_dev;
+//   uint8_t *image_buf;
+//   char meta_buf[META_BUF_SIZE];
+//   bool capture_ok;
+// } camera_ctx_t;
+
+// static void cam_log(const char *fmt, ...)
+// {
+//   va_list ap;
+//   pthread_mutex_lock(&g_console_mutex);
+//   va_start(ap, fmt);
+//   vfprintf(stderr, fmt, ap);
+//   va_end(ap);
+//   fflush(stderr);
+//   pthread_mutex_unlock(&g_console_mutex);
+// }
+
+// static void rb_push(int cam_index, const struct image_chunk_s *c)
+// {
+//   while (1)
+//     {
+//       pthread_mutex_lock(&g_rb_mutex);
+//       int res = rb_write(cam_index, c);
+//       pthread_mutex_unlock(&g_rb_mutex);
+
+//       if (res == 0)
+//         {
+//           break;
+//         }
+//       usleep(500);
+//     }
+// }
+
+// static void uart_write_byte(int fd, uint8_t v)
+// {
+//   if (fd >= 0)
+//     {
+//       write(fd, &v, 1);
+//     }
+// }
+
+// static int uart_read_byte(int fd, uint8_t *v, int retries, int delay_us)
+// {
+//   for (int t = 0; t < retries; t++)
+//     {
+//       if (read(fd, v, 1) == 1)
+//         {
+//           return 0;
+//         }
+//       if (delay_us > 0)
+//         {
+//           usleep(delay_us);
+//         }
+//     }
+//   return -1;
+// }
+
+// static int uart_read_exact(int id, int fd, uint8_t *buf, int len,
+//                            int retries, int delay_us)
+// {
+//   for (int i = 0; i < len; i++)
+//     {
+//       if (uart_read_byte(fd, &buf[i], retries, delay_us) < 0)
+//         {
+//           cam_log("[CAM %d] uart_read_exact timeout at byte %d/%d\n",
+//                   id, i, len);
+//           return -1;
+//         }
+//     }
+//   return 0;
+// }
+
+// static int uart_read_image_payload(int id, int fd, uint8_t *buf,
+//                                    uint32_t size, int timeout_ms)
+// {
+//   uint32_t total = 0;
+//   struct pollfd pfd;
+
+//   pfd.fd     = fd;
+//   pfd.events = POLLIN;
+
+//   while (total < size)
+//     {
+//       pfd.revents = 0;
+//       int pret = poll(&pfd, 1, timeout_ms);
+//       if (pret > 0 && (pfd.revents & POLLIN))
+//         {
+//           ssize_t n = read(fd, buf + total, size - total);
+//           if (n > 0)
+//             {
+//               total += (uint32_t)n;
+//             }
+//         }
+//       else if (pret == 0)
+//         {
+//           cam_log("[CAM %d] UART payload timeout at byte %lu/%lu\n",
+//                   id, (unsigned long)total, (unsigned long)size);
+//           return -1;
+//         }
+//       else if (errno != EINTR)
+//         {
+//           return -1;
+//         }
+//     }
+//   return 0;
+// }
+
+// static void uart_flush(int fd)
+// {
+//   if (fd < 0)
+//     {
+//       return;
+//     }
+//   uint8_t d;
+//   while (read(fd, &d, 1) == 1)
+//     ;
+//   tcflush(fd, TCIFLUSH);
+// }
+
+// static void uart_configure(int id, int fd)
+// {
+//   struct termios t;
+//   tcgetattr(fd, &t);
+//   cfsetispeed(&t, B115200);
+//   cfsetospeed(&t, B115200);
+//   t.c_cflag     = CS8 | CREAD | CLOCAL;
+//   t.c_iflag     = 0;
+//   t.c_oflag     = 0;
+//   t.c_lflag     = 0;
+//   t.c_cc[VMIN]  = 0;
+//   t.c_cc[VTIME] = 0;
+//   tcsetattr(fd, TCSANOW, &t);
+//   cam_log("[CAM %d][UART] Configured 115200 8N1 non-blocking\n", id);
+// }
+
+// static int uart_handshake(int id, int fd)
+// {
+//   uint8_t rx;
+
+//   /* Flush ONLY once before starting handshake attempts */
+//   uart_flush(fd);
+
+//   for (int attempt = 0; attempt < HANDSHAKE_TRIES; attempt++)
+//     {
+//       uart_write_byte(fd, CMD_HANDSHAKE);
+//       cam_log("[CAM %d] TX handshake attempt %d\n", id, attempt + 1);
+
+//       for (int p = 0; p < HANDSHAKE_POLLS; p++)
+//         {
+//           if (uart_read_byte(fd, &rx, 1, 0) == 0 && rx == ACK_BYTE)
+//             {
+//               uart_flush(fd);
+//               cam_log("[CAM %d][UART] HANDSHAKE OK\n", id);
+//               return 0;
+//             }
+//           usleep(100000); /* 100ms * 20 = 2.0s per attempt */
+//         }
+//     }
+
+//   cam_log("[CAM %d][UART] HANDSHAKE FAILED\n", id);
+//   return -1;
+// }
+// /* Defined once in launcher.c — referenced here via extern */
+// extern char   g_cached_report[1024];
+// extern size_t g_cached_report_len;
+
+// static void read_piggybacked_report(int id, int uart_fd)
+// {
+//   uint8_t hdr[6] = {0};
+//   if (uart_read_exact(id, uart_fd, hdr, 6, SIZE_POLLS, SIZE_POLL_US) < 0)
+//     {
+//       cam_log("[CAM %d REPORT] No piggybacked report header\n", id);
+//       return;
+//     }
+
+//   uint32_t rep_len  = (uint32_t)hdr[0]
+//                     | ((uint32_t)hdr[1] << 8)
+//                     | ((uint32_t)hdr[2] << 16)
+//                     | ((uint32_t)hdr[3] << 24);
+//   uint16_t meta_len = (uint16_t)hdr[4] | ((uint16_t)hdr[5] << 8);
+
+//   char meta_buf[32] = {0};
+//   if (meta_len == 0 || meta_len >= sizeof(meta_buf))
+//     {
+//       cam_log("[CAM %d REPORT] Invalid meta_len %u\n", id, meta_len);
+//       return;
+//     }
+
+//   if (uart_read_exact(id, uart_fd, (uint8_t *)meta_buf,
+//                       (int)meta_len, SIZE_POLLS, SIZE_POLL_US) < 0)
+//     {
+//       return;
+//     }
+
+//   if (rep_len == 0 || rep_len >= sizeof(g_cached_report))
+//     {
+//       cam_log("[CAM %d REPORT] Invalid rep_len %lu\n",
+//               id, (unsigned long)rep_len);
+//       return;
+//     }
+
+//   memset(g_cached_report, 0, sizeof(g_cached_report));
+//   if (uart_read_image_payload(id, uart_fd, (uint8_t *)g_cached_report,
+//                               rep_len, 2000) == 0)
+//     {
+//       g_cached_report[rep_len] = '\0';
+//       g_cached_report_len = (size_t)rep_len;
+//       cam_log("[CAM %d REPORT] Cached %lu B (%s) in F4 RAM\n",
+//               id, (unsigned long)g_cached_report_len, meta_buf);
+//     }
+// }
+
+// static uint8_t g_cam1_img_buf[IMG_BUF_SIZE];
+// static uint8_t g_cam2_img_buf[IMG_BUF_SIZE];
+
+// static void *camera_worker_thread(void *arg)
+// {
+//   camera_ctx_t *ctx = (camera_ctx_t *)arg;
+//   int id            = ctx->camera_id;
+//   int cam_idx       = id - 1;
+//   ctx->capture_ok   = false;
+
+//   int uart_fd = open(ctx->uart_dev, O_RDWR | O_NOCTTY | O_NONBLOCK);
+//   if (uart_fd < 0)
+//     {
+//       cam_log("[CAM %d] UART open failed (%s): %s\n",
+//               id, ctx->uart_dev, strerror(errno));
+//       return NULL;
+//     }
+//   uart_configure(id, uart_fd);
+//   uart_flush(uart_fd);
+
+//   if (uart_handshake(id, uart_fd) < 0)
+//     {
+//       goto cleanup;
+//     }
+
+//   uart_flush(uart_fd);
+//   uart_write_byte(uart_fd, CMD_CAPTURE);
+//   cam_log("[CAM %d] CMD_CAPTURE sent — waiting ACK...\n", id);
+
+//   uint8_t ack = 0;
+//   int got_ack = 0;
+//   for (int t = 0; t < ACK_POLLS; t++)
+//     {
+//       if (uart_read_byte(uart_fd, &ack, 1, 0) == 0)
+//         {
+//           if (ack == ACK_BYTE)
+//             {
+//               got_ack = 1;
+//               break;
+//             }
+//         }
+//       usleep(ACK_POLL_US);
+//     }
+//   if (!got_ack)
+//     {
+//       cam_log("[CAM %d] ACK timeout (last byte 0x%02X)\n", id, ack);
+//       goto cleanup;
+//     }
+//   cam_log("[CAM %d] ACK OK\n", id);
+
+//   uint8_t sz[4] = {0};
+//   if (uart_read_exact(id, uart_fd, sz, 4, SIZE_POLLS, SIZE_POLL_US) < 0)
+//     {
+//       goto cleanup;
+//     }
+
+//   uint32_t img_size = (uint32_t)sz[0] |
+//                       ((uint32_t)sz[1] << 8) |
+//                       ((uint32_t)sz[2] << 16) |
+//                       ((uint32_t)sz[3] << 24);
+
+//   cam_log("[CAM %d] JPEG size = %lu B\n", id, (unsigned long)img_size);
+//   if (img_size == 0 || img_size > IMG_BUF_SIZE)
+//     {
+//       goto cleanup;
+//     }
+
+//   uint8_t ml[2] = {0};
+//   if (uart_read_exact(id, uart_fd, ml, 2, SIZE_POLLS, SIZE_POLL_US) < 0)
+//     {
+//       goto cleanup;
+//     }
+
+//   uint16_t meta_len = (uint16_t)ml[0] | ((uint16_t)ml[1] << 8);
+//   if (meta_len == 0 || meta_len >= META_BUF_SIZE)
+//     {
+//       goto cleanup;
+//     }
+
+//   memset(ctx->meta_buf, 0, META_BUF_SIZE);
+//   if (uart_read_exact(id, uart_fd, (uint8_t *)ctx->meta_buf,
+//                       (int)meta_len, SIZE_POLLS, SIZE_POLL_US) < 0)
+//     {
+//       goto cleanup;
+//     }
+//   cam_log("[CAM %d] meta = \"%s\"\n", id, ctx->meta_buf);
+
+//   memset(ctx->image_buf, 0, img_size);
+//   if (uart_read_image_payload(id, uart_fd, ctx->image_buf, img_size, 3000) < 0)
+//     {
+//       goto cleanup;
+//     }
+
+//   cam_log("[CAM %d] JPEG header: %02X %02X %02X | trailer: %02X %02X\n",
+//           id, ctx->image_buf[0], ctx->image_buf[1], ctx->image_buf[2],
+//           ctx->image_buf[img_size - 2], ctx->image_buf[img_size - 1]);
+
+//   /* Push metadata chunk into ring buffer */
+//   struct image_chunk_s mc;
+//   memset(&mc, 0, sizeof(mc));
+//   memcpy(mc.data, ctx->meta_buf, meta_len);
+//   mc.len      = meta_len;
+//   mc.frame_id = (uint16_t)id;
+//   mc.is_last  = 0;
+//   mc.is_meta  = 1;
+//   rb_push(cam_idx, &mc);
+
+//   /* Push all JPEG payload chunks into ring buffer */
+//   uint32_t total = (img_size + CHUNK_SIZE - 1) / CHUNK_SIZE;
+//   for (uint32_t ci = 0; ci < total; ci++)
+//     {
+//       uint32_t off = ci * CHUNK_SIZE;
+//       uint32_t len = img_size - off;
+//       if (len > CHUNK_SIZE)
+//         {
+//           len = CHUNK_SIZE;
+//         }
+
+//       struct image_chunk_s dc;
+//       memset(&dc, 0, sizeof(dc));
+//       memcpy(dc.data, &ctx->image_buf[off], len);
+//       dc.len      = (uint16_t)len;
+//       dc.frame_id = (uint16_t)id;
+//       dc.is_last  = (ci == total - 1) ? 1 : 0;
+//       dc.is_meta  = 0;
+//       rb_push(cam_idx, &dc);
+//     }
+
+//   ctx->capture_ok = true;
+//   cam_log("[CAM %d] Stored %lu bytes in ring buffer — READY\n",
+//           id, (unsigned long)img_size);
+
+//   if (id == 1)
+//     {
+//       read_piggybacked_report(id, uart_fd);
+//     }
+// cleanup:
+//   if (uart_fd >= 0)
+//     {
+//       close(uart_fd);
+//     }
+//   return NULL;
+// }
+
+// int camera_MSN2_main(int argc, char *argv[])
+// {
+//   cam_log("\n================ DUAL CAMERA MSN2 START ================\n");
+
+//   // if (stm32_configgpio(GPIO_5V_OCP_EN) < 0)
+//   //   {
+//   //     return -1;
+//   //   }
+
+//   // // /* Clean 500ms power-off reset for both OpenMV modules */
+//   // stm32_gpiowrite(GPIO_5V_OCP_EN, false);
+//   // usleep(500000);
+//   // stm32_gpiowrite(GPIO_5V_OCP_EN, true);
+//   // usleep(50000);
+
+//   // for (int sec = 6; sec > 0; sec--)
+//   //   {
+//   //     cam_log("[5V POWER] Starting handshake in %d s...\n", sec);
+//   //     sleep(1);
+//   //   }
+
+//   camera_ctx_t cam1_ctx = {
+//     .camera_id  = 1,
+//     .uart_dev   = "/dev/ttyS1",
+//     .image_buf  = g_cam1_img_buf,
+//     .capture_ok = false
+//   };
+
+//   camera_ctx_t cam2_ctx = {
+//     .camera_id  = 2,
+//     .uart_dev   = "/dev/ttyS4",
+//     .image_buf  = g_cam2_img_buf,
+//     .capture_ok = false
+//   };
+
+//   pthread_t thread1, thread2;
+//   pthread_attr_t attr;
+//   pthread_attr_init(&attr);
+//   pthread_attr_setstacksize(&attr, 4096);
+
+//   /* Spawn BOTH threads at T=6s so neither OpenMV module idles out;
+//    * 8192-byte RX buffers + poll() prevent any UART overrun.
+//    */
+//   int ret1 = pthread_create(&thread1, &attr, camera_worker_thread, &cam1_ctx);
+//   int ret2 = pthread_create(&thread2, &attr, camera_worker_thread, &cam2_ctx);
+//   pthread_attr_destroy(&attr);
+
+//   if (ret1 == 0)
+//     {
+//       pthread_join(thread1, NULL);
+//     }
+//   else
+//     {
+//       cam_log("[MAIN] Failed to spawn Camera 1 thread: %d\n", ret1);
+//     }
+
+//   if (ret2 == 0)
+//     {
+//       pthread_join(thread2, NULL);
+//     }
+//   else
+//     {
+//       cam_log("[MAIN] Failed to spawn Camera 2 thread: %d\n", ret2);
+//     }
+
+//   /* Give Hello subscriber time to finish printing CAM 1 and CAM 2 hex dumps */
+//   sleep(10);
+
+//   cam_log("\n================ DUAL CAMERA MSN2 DONE ================\n");
+//   return 0;
+// } working report code 
+// #include <nuttx/config.h>
+// #include <stdio.h>
+// #include <stdarg.h>
+// #include <stdint.h>
+// #include <stdlib.h>
+// #include <stdbool.h>
+// #include <string.h>
+// #include <unistd.h>
+// #include <fcntl.h>
+// #include <errno.h>
+// #include <termios.h>
+// #include <pthread.h>
+// #include <poll.h>
+// #include <time.h>
+// #include <nuttx/arch.h>
+// #include "ring_buffer.h"
+// #include <arch/board/board.h>
+// #include "stm32_gpio.h"
+
+// extern int stm32_configgpio(uint32_t cfgset);
+// extern void stm32_gpiowrite(uint32_t pinset, bool value);
+// extern bool stm32_gpioread(uint32_t pinset);
+
+// #define CMD_HANDSHAKE 0x01
+// #define CMD_CAPTURE   0x02
+// #define ACK_BYTE      0xAA
+
+// #define IMG_BUF_SIZE  (16000u)
+// #define META_BUF_SIZE (128u)
+
+// #define HANDSHAKE_TRIES 5
+// #define HANDSHAKE_POLLS 20
+// #define ACK_POLLS       300
+// #define ACK_POLL_US     10000
+// #define SIZE_POLLS      300
+// #define SIZE_POLL_US    10000
+
+// typedef struct
+// {
+//   int camera_id;
+//   const char *uart_dev;
+//   uint8_t *image_buf;
+//   char meta_buf[META_BUF_SIZE];
+//   uint32_t reported_last_id;
+//   bool capture_ok;
+// } camera_ctx_t;
+
+// /* Defined once in launcher.c — referenced here via extern */
+// extern char   g_cached_report[256];
+// extern size_t g_cached_report_len;
+
+// /* 2-thread barrier so RGB and NIR fire CMD_CAPTURE with identical seq_id */
+// static pthread_mutex_t g_sync_mtx     = PTHREAD_MUTEX_INITIALIZER;
+// static pthread_cond_t  g_sync_cond    = PTHREAD_COND_INITIALIZER;
+// static int             g_hs_done      = 0;
+// static uint32_t        g_rgb_last_id  = 0;
+// static uint32_t        g_assigned_id  = 0;
+// static uint32_t        g_fallback_seq = 0;
+
+// static void cam_log(const char *fmt, ...)
+// {
+//   va_list ap;
+//   pthread_mutex_lock(&g_console_mutex);
+//   va_start(ap, fmt);
+//   vfprintf(stderr, fmt, ap);
+//   va_end(ap);
+//   fflush(stderr);
+//   pthread_mutex_unlock(&g_console_mutex);
+// }
+
+// static void rb_push(int cam_index, const struct image_chunk_s *c)
+// {
+//   while (1)
+//     {
+//       pthread_mutex_lock(&g_rb_mutex);
+//       int res = rb_write(cam_index, c);
+//       pthread_mutex_unlock(&g_rb_mutex);
+
+//       if (res == 0)
+//         {
+//           break;
+//         }
+//       usleep(500);
+//     }
+// }
+
+// static void uart_write_byte(int fd, uint8_t v)
+// {
+//   if (fd >= 0)
+//     {
+//       write(fd, &v, 1);
+//     }
+// }
+
+// static void uart_write_bytes(int fd, const uint8_t *buf, size_t len)
+// {
+//   if (fd < 0)
+//     {
+//       return;
+//     }
+//   size_t sent = 0;
+//   while (sent < len)
+//     {
+//       ssize_t n = write(fd, buf + sent, len - sent);
+//       if (n > 0)
+//         {
+//           sent += (size_t)n;
+//         }
+//       else
+//         {
+//           usleep(1000);
+//         }
+//     }
+// }
+
+// static int uart_read_byte(int fd, uint8_t *v, int retries, int delay_us)
+// {
+//   for (int t = 0; t < retries; t++)
+//     {
+//       if (read(fd, v, 1) == 1)
+//         {
+//           return 0;
+//         }
+//       if (delay_us > 0)
+//         {
+//           usleep(delay_us);
+//         }
+//     }
+//   return -1;
+// }
+
+// static int uart_read_exact(int id, int fd, uint8_t *buf, int len,
+//                            int retries, int delay_us)
+// {
+//   for (int i = 0; i < len; i++)
+//     {
+//       if (uart_read_byte(fd, &buf[i], retries, delay_us) < 0)
+//         {
+//           cam_log("[CAM %d] uart_read_exact timeout at byte %d/%d\n",
+//                   id, i, len);
+//           return -1;
+//         }
+//     }
+//   return 0;
+// }
+
+// static int uart_read_image_payload(int id, int fd, uint8_t *buf,
+//                                    uint32_t size, int timeout_ms)
+// {
+//   uint32_t total = 0;
+//   struct pollfd pfd;
+
+//   pfd.fd     = fd;
+//   pfd.events = POLLIN;
+
+//   while (total < size)
+//     {
+//       pfd.revents = 0;
+//       int pret = poll(&pfd, 1, timeout_ms);
+//       if (pret > 0 && (pfd.revents & POLLIN))
+//         {
+//           ssize_t n = read(fd, buf + total, size - total);
+//           if (n > 0)
+//             {
+//               total += (uint32_t)n;
+//             }
+//         }
+//       else if (pret == 0)
+//         {
+//           cam_log("[CAM %d] UART payload timeout at byte %lu/%lu\n",
+//                   id, (unsigned long)total, (unsigned long)size);
+//           return -1;
+//         }
+//       else if (errno != EINTR)
+//         {
+//           return -1;
+//         }
+//     }
+//   return 0;
+// }
+
+// static void uart_flush(int fd)
+// {
+//   if (fd < 0)
+//     {
+//       return;
+//     }
+//   uint8_t d;
+//   while (read(fd, &d, 1) == 1)
+//     ;
+//   tcflush(fd, TCIFLUSH);
+// }
+
+// static void uart_configure(int id, int fd)
+// {
+//   struct termios t;
+//   tcgetattr(fd, &t);
+//   cfsetispeed(&t, B115200);
+//   cfsetospeed(&t, B115200);
+//   t.c_cflag     = CS8 | CREAD | CLOCAL;
+//   t.c_iflag     = 0;
+//   t.c_oflag     = 0;
+//   t.c_lflag     = 0;
+//   t.c_cc[VMIN]  = 0;
+//   t.c_cc[VTIME] = 0;
+//   tcsetattr(fd, TCSANOW, &t);
+//   cam_log("[CAM %d][UART] Configured 115200 8N1 non-blocking\n", id);
+// }
+
+// static int uart_handshake(int id, int fd, uint32_t *out_last_id)
+// {
+//   uint8_t rx;
+
+//   /* Flush ONLY once before starting handshake attempts */
+//   uart_flush(fd);
+
+//   for (int attempt = 0; attempt < HANDSHAKE_TRIES; attempt++)
+//     {
+//       uart_write_byte(fd, CMD_HANDSHAKE);
+//       cam_log("[CAM %d] TX handshake attempt %d\n", id, attempt + 1);
+
+//       for (int p = 0; p < HANDSHAKE_POLLS; p++)
+//         {
+//           if (uart_read_byte(fd, &rx, 1, 0) == 0 && rx == ACK_BYTE)
+//             {
+//               if (id == 1)
+//                 {
+//                   /* CAM 1 (RGB) sends 4-byte little-endian LAST_ID after 0xAA */
+//                   uint8_t id_bytes[4] = {0};
+//                   if (uart_read_exact(id, fd, id_bytes, 4, 50, 10000) == 0)
+//                     {
+//                       *out_last_id = (uint32_t)id_bytes[0]
+//                                    | ((uint32_t)id_bytes[1] << 8)
+//                                    | ((uint32_t)id_bytes[2] << 16)
+//                                    | ((uint32_t)id_bytes[3] << 24);
+//                       uart_flush(fd);
+//                       cam_log("[CAM 1][UART] HANDSHAKE OK (LAST_ID=%lu)\n",
+//                               (unsigned long)*out_last_id);
+//                       return 0;
+//                     }
+//                 }
+//               else
+//                 {
+//                   *out_last_id = 0;
+//                   uart_flush(fd);
+//                   cam_log("[CAM %d][UART] HANDSHAKE OK\n", id);
+//                   return 0;
+//                 }
+//             }
+//           usleep(100000); /* 100ms * 20 = 2.0s per attempt */
+//         }
+//     }
+
+//   cam_log("[CAM %d][UART] HANDSHAKE FAILED\n", id);
+//   return -1;
+// }
+
+// static void read_piggybacked_report(int id, int uart_fd)
+// {
+//   uint8_t hdr[6] = {0};
+//   if (uart_read_exact(id, uart_fd, hdr, 6, SIZE_POLLS, SIZE_POLL_US) < 0)
+//     {
+//       cam_log("[CAM %d REPORT] No piggybacked report header\n", id);
+//       return;
+//     }
+
+//   uint32_t rep_len  = (uint32_t)hdr[0]
+//                     | ((uint32_t)hdr[1] << 8)
+//                     | ((uint32_t)hdr[2] << 16)
+//                     | ((uint32_t)hdr[3] << 24);
+//   uint16_t meta_len = (uint16_t)hdr[4] | ((uint16_t)hdr[5] << 8);
+
+//   char meta_buf[32] = {0};
+//   if (meta_len == 0 || meta_len >= sizeof(meta_buf))
+//     {
+//       cam_log("[CAM %d REPORT] Invalid meta_len %u\n", id, meta_len);
+//       return;
+//     }
+
+//   if (uart_read_exact(id, uart_fd, (uint8_t *)meta_buf,
+//                       (int)meta_len, SIZE_POLLS, SIZE_POLL_US) < 0)
+//     {
+//       return;
+//     }
+
+//   if (rep_len == 0 || rep_len >= sizeof(g_cached_report) - 48)
+//     {
+//       cam_log("[CAM %d REPORT] Invalid rep_len %lu\n",
+//               id, (unsigned long)rep_len);
+//       return;
+//     }
+
+//   memset(g_cached_report, 0, sizeof(g_cached_report));
+//   if (uart_read_image_payload(id, uart_fd, (uint8_t *)g_cached_report,
+//                               rep_len, 2000) == 0)
+//     {
+//       g_cached_report[rep_len] = '\0';
+//       g_cached_report_len = (size_t)rep_len;
+//       cam_log("[CAM %d REPORT] Cached Line 1 (%lu B, %s) in F4 RAM\n",
+//               id, (unsigned long)g_cached_report_len, meta_buf);
+//     }
+// }
+
+// static uint8_t g_cam1_img_buf[IMG_BUF_SIZE];
+// static uint8_t g_cam2_img_buf[IMG_BUF_SIZE];
+
+// static void *camera_worker_thread(void *arg)
+// {
+//   camera_ctx_t *ctx = (camera_ctx_t *)arg;
+//   int id            = ctx->camera_id;
+//   int cam_idx       = id - 1;
+//   ctx->capture_ok   = false;
+
+//   int uart_fd = open(ctx->uart_dev, O_RDWR | O_NOCTTY | O_NONBLOCK);
+//   if (uart_fd < 0)
+//     {
+//       cam_log("[CAM %d] UART open failed (%s): %s\n",
+//               id, ctx->uart_dev, strerror(errno));
+//       return NULL;
+//     }
+//   uart_configure(id, uart_fd);
+//   uart_flush(uart_fd);
+
+//   if (uart_handshake(id, uart_fd, &ctx->reported_last_id) < 0)
+//     {
+//       goto cleanup;
+//     }
+
+//   /* Synchronize both cameras so they trigger CMD_CAPTURE with identical seq_id */
+//   pthread_mutex_lock(&g_sync_mtx);
+//   if (id == 1)
+//     {
+//       g_rgb_last_id = ctx->reported_last_id;
+//     }
+//   g_hs_done++;
+//   if (g_hs_done < 2)
+//     {
+//       struct timespec ts;
+//       clock_gettime(CLOCK_REALTIME, &ts);
+//       ts.tv_sec += 4;
+//       pthread_cond_timedwait(&g_sync_cond, &g_sync_mtx, &ts);
+//     }
+//   else
+//     {
+//       uint32_t base = (g_rgb_last_id > g_fallback_seq) ? g_rgb_last_id : g_fallback_seq;
+//       g_assigned_id = base + 1;
+//       g_fallback_seq = g_assigned_id;
+//       pthread_cond_broadcast(&g_sync_cond);
+//     }
+//   uint32_t seq_id = g_assigned_id;
+//   pthread_mutex_unlock(&g_sync_mtx);
+
+//   uart_flush(uart_fd);
+
+//   /* Send 5-byte command: CMD_CAPTURE (0x02) + 4-byte little-endian seq_id */
+//   uint8_t cmd_pkt[5] = {
+//     CMD_CAPTURE,
+//     (uint8_t)(seq_id & 0xFF),
+//     (uint8_t)((seq_id >> 8) & 0xFF),
+//     (uint8_t)((seq_id >> 16) & 0xFF),
+//     (uint8_t)((seq_id >> 24) & 0xFF)
+//   };
+//   uart_write_bytes(uart_fd, cmd_pkt, sizeof(cmd_pkt));
+//   cam_log("[CAM %d] CMD_CAPTURE (ID=%04lu) sent — waiting ACK...\n",
+//           id, (unsigned long)seq_id);
+
+//   uint8_t ack = 0;
+//   int got_ack = 0;
+//   for (int t = 0; t < ACK_POLLS; t++)
+//     {
+//       if (uart_read_byte(uart_fd, &ack, 1, 0) == 0)
+//         {
+//           if (ack == ACK_BYTE)
+//             {
+//               got_ack = 1;
+//               break;
+//             }
+//         }
+//       usleep(ACK_POLL_US);
+//     }
+//   if (!got_ack)
+//     {
+//       cam_log("[CAM %d] ACK timeout (last byte 0x%02X)\n", id, ack);
+//       goto cleanup;
+//     }
+//   cam_log("[CAM %d] ACK OK\n", id);
+
+//   uint8_t sz[4] = {0};
+//   if (uart_read_exact(id, uart_fd, sz, 4, SIZE_POLLS, SIZE_POLL_US) < 0)
+//     {
+//       goto cleanup;
+//     }
+
+//   uint32_t img_size = (uint32_t)sz[0] |
+//                       ((uint32_t)sz[1] << 8) |
+//                       ((uint32_t)sz[2] << 16) |
+//                       ((uint32_t)sz[3] << 24);
+
+//   cam_log("[CAM %d] JPEG size = %lu B\n", id, (unsigned long)img_size);
+//   if (img_size == 0 || img_size > IMG_BUF_SIZE)
+//     {
+//       goto cleanup;
+//     }
+
+//   uint8_t ml[2] = {0};
+//   if (uart_read_exact(id, uart_fd, ml, 2, SIZE_POLLS, SIZE_POLL_US) < 0)
+//     {
+//       goto cleanup;
+//     }
+
+//   uint16_t meta_len = (uint16_t)ml[0] | ((uint16_t)ml[1] << 8);
+//   if (meta_len == 0 || meta_len >= META_BUF_SIZE)
+//     {
+//       goto cleanup;
+//     }
+
+//   memset(ctx->meta_buf, 0, META_BUF_SIZE);
+//   if (uart_read_exact(id, uart_fd, (uint8_t *)ctx->meta_buf,
+//                       (int)meta_len, SIZE_POLLS, SIZE_POLL_US) < 0)
+//     {
+//       goto cleanup;
+//     }
+//   cam_log("[CAM %d] meta = \"%s\"\n", id, ctx->meta_buf);
+
+//   memset(ctx->image_buf, 0, img_size);
+//   if (uart_read_image_payload(id, uart_fd, ctx->image_buf, img_size, 3000) < 0)
+//     {
+//       goto cleanup;
+//     }
+
+//   cam_log("[CAM %d] JPEG header: %02X %02X %02X | trailer: %02X %02X\n",
+//           id, ctx->image_buf[0], ctx->image_buf[1], ctx->image_buf[2],
+//           ctx->image_buf[img_size - 2], ctx->image_buf[img_size - 1]);
+
+//   /* Push metadata chunk into ring buffer */
+//   struct image_chunk_s mc;
+//   memset(&mc, 0, sizeof(mc));
+//   memcpy(mc.data, ctx->meta_buf, meta_len);
+//   mc.len      = meta_len;
+//   mc.frame_id = (uint16_t)id;
+//   mc.is_last  = 0;
+//   mc.is_meta  = 1;
+//   rb_push(cam_idx, &mc);
+
+//   /* Push all JPEG payload chunks into ring buffer */
+//   uint32_t total = (img_size + CHUNK_SIZE - 1) / CHUNK_SIZE;
+//   for (uint32_t ci = 0; ci < total; ci++)
+//     {
+//       uint32_t off = ci * CHUNK_SIZE;
+//       uint32_t len = img_size - off;
+//       if (len > CHUNK_SIZE)
+//         {
+//           len = CHUNK_SIZE;
+//         }
+
+//       struct image_chunk_s dc;
+//       memset(&dc, 0, sizeof(dc));
+//       memcpy(dc.data, &ctx->image_buf[off], len);
+//       dc.len      = (uint16_t)len;
+//       dc.frame_id = (uint16_t)id;
+//       dc.is_last  = (ci == total - 1) ? 1 : 0;
+//       dc.is_meta  = 0;
+//       rb_push(cam_idx, &dc);
+//     }
+
+//   ctx->capture_ok = true;
+//   cam_log("[CAM %d] Stored %lu bytes in ring buffer — READY\n",
+//           id, (unsigned long)img_size);
+
+//   if (id == 1)
+//     {
+//       read_piggybacked_report(id, uart_fd);
+//     }
+// cleanup:
+//   if (uart_fd >= 0)
+//     {
+//       close(uart_fd);
+//     }
+//   return NULL;
+// }
+
+// int camera_MSN2_main(int argc, char *argv[])
+// {
+//   cam_log("\n================ DUAL CAMERA MSN2 START ================\n");
+
+//   camera_ctx_t cam1_ctx = {
+//     .camera_id  = 1,
+//     .uart_dev   = "/dev/ttyS1",
+//     .image_buf  = g_cam1_img_buf,
+//     .capture_ok = false
+//   };
+
+//   camera_ctx_t cam2_ctx = {
+//     .camera_id  = 2,
+//     .uart_dev   = "/dev/ttyS4",
+//     .image_buf  = g_cam2_img_buf,
+//     .capture_ok = false
+//   };
+
+//   /* Reset barrier state for this capture cycle */
+//   pthread_mutex_lock(&g_sync_mtx);
+//   g_hs_done     = 0;
+//   g_rgb_last_id = 0;
+//   g_assigned_id = 0;
+//   pthread_mutex_unlock(&g_sync_mtx);
+
+//   pthread_t thread1, thread2;
+//   pthread_attr_t attr;
+//   pthread_attr_init(&attr);
+//   pthread_attr_setstacksize(&attr, 4096);
+
+//   int ret1 = pthread_create(&thread1, &attr, camera_worker_thread, &cam1_ctx);
+//   int ret2 = pthread_create(&thread2, &attr, camera_worker_thread, &cam2_ctx);
+//   pthread_attr_destroy(&attr);
+
+//   if (ret1 == 0)
+//     {
+//       pthread_join(thread1, NULL);
+//     }
+//   else
+//     {
+//       cam_log("[MAIN] Failed to spawn Camera 1 thread: %d\n", ret1);
+//     }
+
+//   if (ret2 == 0)
+//     {
+//       pthread_join(thread2, NULL);
+//     }
+//   else
+//     {
+//       cam_log("[MAIN] Failed to spawn Camera 2 thread: %d\n", ret2);
+//     }
+
+//   /* Append Line 2: "nir:<cnt>/<bytes>B pair:<id> <class>/nir\n" */
+//   // if (cam1_ctx.capture_ok && cam2_ctx.capture_ok)
+//   //   {
+//   //     char cls4[8] = "unkn";
+//   //     const char *p_cls = strstr(cam1_ctx.meta_buf, "_CLS:");
+//   //     if (p_cls != NULL)
+//   //       {
+//   //         sscanf(p_cls + 5, "%4s", cls4);
+//   //       }
+
+//   //     int nir_cnt = 0;
+//   //     unsigned long nir_bytes = 0;
+//   //     const char *p_ntot = strstr(cam2_ctx.meta_buf, "_NTOT:");
+//   //     if (p_ntot != NULL)
+//   //       {
+//   //         sscanf(p_ntot + 6, "%d/%luB", &nir_cnt, &nir_bytes);
+//   //       }
+
+//   //     if (g_cached_report_len < sizeof(g_cached_report) - 1)
+//   //       {
+//   //         int added = snprintf(
+//   //             g_cached_report + g_cached_report_len,
+//   //             sizeof(g_cached_report) - g_cached_report_len,
+//   //             "nir:%d/%luB pair:%04lu %s/nir\n",
+//   //             nir_cnt,
+//   //             nir_bytes,
+//   //             (unsigned long)g_assigned_id,
+//   //             cls4);
+//   //         if (added > 0)
+//   //           {
+//   //             size_t rem = sizeof(g_cached_report) - 1 - g_cached_report_len;
+//   //             g_cached_report_len += ((size_t)added < rem) ? (size_t)added : rem;
+//   //           }
+//   //       }
+//   //   }
+//   if (cam1_ctx.capture_ok && cam2_ctx.capture_ok)
+//     {
+//       int nir_cnt = 0;
+//       unsigned long nir_bytes = 0;
+//       const char *p_ntot = strstr(cam2_ctx.meta_buf, "_NTOT:");
+//       if (p_ntot != NULL)
+//         {
+//           sscanf(p_ntot + 6, "%d/%luB", &nir_cnt, &nir_bytes);
+//         }
+
+//       /* Strip trailing '\n' from Line 1 */
+//       while (g_cached_report_len > 0 &&
+//              (g_cached_report[g_cached_report_len - 1] == '\n' ||
+//               g_cached_report[g_cached_report_len - 1] == '\r'))
+//         {
+//           g_cached_report[--g_cached_report_len] = '\0';
+//         }
+
+//       /* Append " nir:<cnt>/<bytes>B\n<total_pairs>\n" */
+//       if (g_cached_report_len < sizeof(g_cached_report) - 1)
+//         {
+//           int added = snprintf(
+//               g_cached_report + g_cached_report_len,
+//               sizeof(g_cached_report) - g_cached_report_len,
+//               " nir:%d/%luB\n%lu\n",
+//               nir_cnt,
+//               nir_bytes,
+//               (unsigned long)g_assigned_id);
+//           if (added > 0)
+//             {
+//               size_t rem = sizeof(g_cached_report) - 1 - g_cached_report_len;
+//               g_cached_report_len += ((size_t)added < rem) ? (size_t)added : rem;
+//             }
+//         }
+//     }
+
+//   /* Give Hello subscriber time to finish printing CAM 1 and CAM 2 hex dumps */
+//   sleep(10);
+
+//   cam_log("\n================ DUAL CAMERA MSN2 DONE ================\n");
+//   return 0;
+// }
+// #include <nuttx/config.h>
+// #include <stdio.h>
+// #include <stdarg.h>
+// #include <stdint.h>
+// #include <stdlib.h>
+// #include <stdbool.h>
+// #include <string.h>
+// #include <unistd.h>
+// #include <fcntl.h>
+// #include <errno.h>
+// #include <termios.h>
+// #include <pthread.h>
+// #include <poll.h>
+// #include <time.h>
+// #include <nuttx/arch.h>
+// #include "ring_buffer.h"
+// #include <arch/board/board.h>
+// #include "stm32_gpio.h"
+
+// extern int stm32_configgpio(uint32_t cfgset);
+// extern void stm32_gpiowrite(uint32_t pinset, bool value);
+// extern bool stm32_gpioread(uint32_t pinset);
+
+// #define CMD_HANDSHAKE 0x01
+// #define CMD_CAPTURE   0x02
+// #define ACK_BYTE      0xAA
+
+// #define IMG_BUF_SIZE  (16000u)
+// #define META_BUF_SIZE (128u)
+
+// #define HANDSHAKE_TRIES 5
+// #define HANDSHAKE_POLLS 20
+// #define ACK_POLLS       300
+// #define ACK_POLL_US     10000
+// #define SIZE_POLLS      300
+// #define SIZE_POLL_US    10000
+
+// typedef struct
+// {
+//   int camera_id;
+//   const char *uart_dev;
+//   uint8_t *image_buf;
+//   char meta_buf[META_BUF_SIZE];
+//   uint32_t reported_last_id;
+//   bool capture_ok;
+// } camera_ctx_t;
+
+// /* Defined once in launcher.c — referenced here via extern */
+// extern char   g_cached_report[256];
+// extern size_t g_cached_report_len;
+
+// /* 2-thread barrier so RGB and NIR fire CMD_CAPTURE with identical seq_id */
+// static pthread_mutex_t g_sync_mtx    = PTHREAD_MUTEX_INITIALIZER;
+// static pthread_cond_t  g_sync_cond   = PTHREAD_COND_INITIALIZER;
+// static int             g_hs_done     = 0;
+// static uint32_t        g_rgb_last_id = 0;
+// static uint32_t        g_assigned_id = 0;
+
+// static void cam_log(const char *fmt, ...)
+// {
+//   va_list ap;
+//   pthread_mutex_lock(&g_console_mutex);
+//   va_start(ap, fmt);
+//   vfprintf(stderr, fmt, ap);
+//   va_end(ap);
+//   fflush(stderr);
+//   pthread_mutex_unlock(&g_console_mutex);
+// }
+
+// static void rb_push(int cam_index, const struct image_chunk_s *c)
+// {
+//   while (1)
+//     {
+//       pthread_mutex_lock(&g_rb_mutex);
+//       int res = rb_write(cam_index, c);
+//       pthread_mutex_unlock(&g_rb_mutex);
+
+//       if (res == 0)
+//         {
+//           break;
+//         }
+//       usleep(500);
+//     }
+// }
+
+// static void uart_write_byte(int fd, uint8_t v)
+// {
+//   if (fd >= 0)
+//     {
+//       write(fd, &v, 1);
+//     }
+// }
+
+// static void uart_write_bytes(int fd, const uint8_t *buf, size_t len)
+// {
+//   if (fd < 0)
+//     {
+//       return;
+//     }
+//   size_t sent = 0;
+//   while (sent < len)
+//     {
+//       ssize_t n = write(fd, buf + sent, len - sent);
+//       if (n > 0)
+//         {
+//           sent += (size_t)n;
+//         }
+//       else
+//         {
+//           usleep(1000);
+//         }
+//     }
+// }
+
+// static int uart_read_byte(int fd, uint8_t *v, int retries, int delay_us)
+// {
+//   for (int t = 0; t < retries; t++)
+//     {
+//       if (read(fd, v, 1) == 1)
+//         {
+//           return 0;
+//         }
+//       if (delay_us > 0)
+//         {
+//           usleep(delay_us);
+//         }
+//     }
+//   return -1;
+// }
+
+// static int uart_read_exact(int id, int fd, uint8_t *buf, int len,
+//                            int retries, int delay_us)
+// {
+//   for (int i = 0; i < len; i++)
+//     {
+//       if (uart_read_byte(fd, &buf[i], retries, delay_us) < 0)
+//         {
+//           cam_log("[CAM %d] uart_read_exact timeout at byte %d/%d\n",
+//                   id, i, len);
+//           return -1;
+//         }
+//     }
+//   return 0;
+// }
+
+// static int uart_read_image_payload(int id, int fd, uint8_t *buf,
+//                                    uint32_t size, int timeout_ms)
+// {
+//   uint32_t total = 0;
+//   struct pollfd pfd;
+
+//   pfd.fd     = fd;
+//   pfd.events = POLLIN;
+
+//   while (total < size)
+//     {
+//       pfd.revents = 0;
+//       int pret = poll(&pfd, 1, timeout_ms);
+//       if (pret > 0 && (pfd.revents & POLLIN))
+//         {
+//           ssize_t n = read(fd, buf + total, size - total);
+//           if (n > 0)
+//             {
+//               total += (uint32_t)n;
+//             }
+//         }
+//       else if (pret == 0)
+//         {
+//           cam_log("[CAM %d] UART payload timeout at byte %lu/%lu\n",
+//                   id, (unsigned long)total, (unsigned long)size);
+//           return -1;
+//         }
+//       else if (errno != EINTR)
+//         {
+//           return -1;
+//         }
+//     }
+//   return 0;
+// }
+
+// static void uart_flush(int fd)
+// {
+//   if (fd < 0)
+//     {
+//       return;
+//     }
+//   uint8_t d;
+//   while (read(fd, &d, 1) == 1)
+//     ;
+//   tcflush(fd, TCIFLUSH);
+// }
+
+// static void uart_configure(int id, int fd)
+// {
+//   struct termios t;
+//   tcgetattr(fd, &t);
+//   cfsetispeed(&t, B115200);
+//   cfsetospeed(&t, B115200);
+//   t.c_cflag     = CS8 | CREAD | CLOCAL;
+//   t.c_iflag     = 0;
+//   t.c_oflag     = 0;
+//   t.c_lflag     = 0;
+//   t.c_cc[VMIN]  = 0;
+//   t.c_cc[VTIME] = 0;
+//   tcsetattr(fd, TCSANOW, &t);
+//   cam_log("[CAM %d][UART] Configured 115200 8N1 non-blocking\n", id);
+// }
+
+// static int uart_handshake(int id, int fd, uint32_t *out_last_id)
+// {
+//   uint8_t rx;
+
+//   /* Flush ONLY once before starting handshake attempts */
+//   uart_flush(fd);
+
+//   for (int attempt = 0; attempt < HANDSHAKE_TRIES; attempt++)
+//     {
+//       uart_write_byte(fd, CMD_HANDSHAKE);
+//       cam_log("[CAM %d] TX handshake attempt %d\n", id, attempt + 1);
+
+//       for (int p = 0; p < HANDSHAKE_POLLS; p++)
+//         {
+//           if (uart_read_byte(fd, &rx, 1, 0) == 0 && rx == ACK_BYTE)
+//             {
+//               if (id == 1)
+//                 {
+//                   /* CAM 1 (RGB) sends 4-byte little-endian LAST_ID after 0xAA */
+//                   uint8_t id_bytes[4] = {0};
+//                   if (uart_read_exact(id, fd, id_bytes, 4, 50, 10000) == 0)
+//                     {
+//                       *out_last_id = (uint32_t)id_bytes[0]
+//                                    | ((uint32_t)id_bytes[1] << 8)
+//                                    | ((uint32_t)id_bytes[2] << 16)
+//                                    | ((uint32_t)id_bytes[3] << 24);
+//                       uart_flush(fd);
+//                       cam_log("[CAM 1][UART] HANDSHAKE OK (LAST_ID=%lu)\n",
+//                               (unsigned long)*out_last_id);
+//                       return 0;
+//                     }
+//                 }
+//               else
+//                 {
+//                   *out_last_id = 0;
+//                   uart_flush(fd);
+//                   cam_log("[CAM %d][UART] HANDSHAKE OK\n", id);
+//                   return 0;
+//                 }
+//             }
+//           usleep(100000); /* 100ms * 20 = 2.0s per attempt */
+//         }
+//     }
+
+//   cam_log("[CAM %d][UART] HANDSHAKE FAILED\n", id);
+//   return -1;
+// }
+
+// static void read_piggybacked_report(int id, int uart_fd)
+// {
+//   uint8_t hdr[6] = {0};
+//   if (uart_read_exact(id, uart_fd, hdr, 6, SIZE_POLLS, SIZE_POLL_US) < 0)
+//     {
+//       cam_log("[CAM %d REPORT] No piggybacked report header\n", id);
+//       return;
+//     }
+
+//   uint32_t rep_len  = (uint32_t)hdr[0]
+//                     | ((uint32_t)hdr[1] << 8)
+//                     | ((uint32_t)hdr[2] << 16)
+//                     | ((uint32_t)hdr[3] << 24);
+//   uint16_t meta_len = (uint16_t)hdr[4] | ((uint16_t)hdr[5] << 8);
+
+//   char meta_buf[32] = {0};
+//   if (meta_len == 0 || meta_len >= sizeof(meta_buf))
+//     {
+//       cam_log("[CAM %d REPORT] Invalid meta_len %u\n", id, meta_len);
+//       return;
+//     }
+
+//   if (uart_read_exact(id, uart_fd, (uint8_t *)meta_buf,
+//                       (int)meta_len, SIZE_POLLS, SIZE_POLL_US) < 0)
+//     {
+//       return;
+//     }
+
+//   if (rep_len == 0 || rep_len >= sizeof(g_cached_report) - 32)
+//     {
+//       cam_log("[CAM %d REPORT] Invalid rep_len %lu\n",
+//               id, (unsigned long)rep_len);
+//       return;
+//     }
+
+//   memset(g_cached_report, 0, sizeof(g_cached_report));
+//   if (uart_read_image_payload(id, uart_fd, (uint8_t *)g_cached_report,
+//                               rep_len, 2000) == 0)
+//     {
+//       g_cached_report[rep_len] = '\0';
+//       g_cached_report_len = (size_t)rep_len;
+//       cam_log("[CAM %d REPORT] Cached Line 1 (%lu B, %s) in F4 RAM\n",
+//               id, (unsigned long)g_cached_report_len, meta_buf);
+//     }
+// }
+
+// static uint8_t g_cam1_img_buf[IMG_BUF_SIZE];
+// static uint8_t g_cam2_img_buf[IMG_BUF_SIZE];
+
+// static void *camera_worker_thread(void *arg)
+// {
+//   camera_ctx_t *ctx = (camera_ctx_t *)arg;
+//   int id            = ctx->camera_id;
+//   int cam_idx       = id - 1;
+//   ctx->capture_ok   = false;
+
+//   int uart_fd = open(ctx->uart_dev, O_RDWR | O_NOCTTY | O_NONBLOCK);
+//   if (uart_fd < 0)
+//     {
+//       cam_log("[CAM %d] UART open failed (%s): %s\n",
+//               id, ctx->uart_dev, strerror(errno));
+//       return NULL;
+//     }
+//   uart_configure(id, uart_fd);
+//   uart_flush(uart_fd);
+
+//   if (uart_handshake(id, uart_fd, &ctx->reported_last_id) < 0)
+//     {
+//       goto cleanup;
+//     }
+
+//   /* Synchronize both cameras so assigned_id = rgb_last_id + 1 (1 on first image) */
+//   pthread_mutex_lock(&g_sync_mtx);
+//   if (id == 1)
+//     {
+//       g_rgb_last_id = ctx->reported_last_id;
+//     }
+//   g_hs_done++;
+//   if (g_hs_done < 2)
+//     {
+//       struct timespec ts;
+//       clock_gettime(CLOCK_REALTIME, &ts);
+//       ts.tv_sec += 6;
+//       pthread_cond_timedwait(&g_sync_cond, &g_sync_mtx, &ts);
+//     }
+
+//   if (g_assigned_id == 0)
+//     {
+//       g_assigned_id = g_rgb_last_id + 1; /* 0 + 1 = 1 when flash is empty */
+//       pthread_cond_broadcast(&g_sync_cond);
+//     }
+//   uint32_t seq_id = g_assigned_id;
+//   pthread_mutex_unlock(&g_sync_mtx);
+
+//   uart_flush(uart_fd);
+
+//   /* Send 5-byte command: CMD_CAPTURE (0x02) + 4-byte little-endian seq_id */
+//   uint8_t cmd_pkt[5] = {
+//     CMD_CAPTURE,
+//     (uint8_t)(seq_id & 0xFF),
+//     (uint8_t)((seq_id >> 8) & 0xFF),
+//     (uint8_t)((seq_id >> 16) & 0xFF),
+//     (uint8_t)((seq_id >> 24) & 0xFF)
+//   };
+//   uart_write_bytes(uart_fd, cmd_pkt, sizeof(cmd_pkt));
+//   cam_log("[CAM %d] CMD_CAPTURE (ID=%04lu) sent — waiting ACK...\n",
+//           id, (unsigned long)seq_id);
+
+//   uint8_t ack = 0;
+//   int got_ack = 0;
+//   for (int t = 0; t < ACK_POLLS; t++)
+//     {
+//       if (uart_read_byte(uart_fd, &ack, 1, 0) == 0)
+//         {
+//           if (ack == ACK_BYTE)
+//             {
+//               got_ack = 1;
+//               break;
+//             }
+//         }
+//       usleep(ACK_POLL_US);
+//     }
+//   if (!got_ack)
+//     {
+//       cam_log("[CAM %d] ACK timeout (last byte 0x%02X)\n", id, ack);
+//       goto cleanup;
+//     }
+//   cam_log("[CAM %d] ACK OK\n", id);
+
+//   uint8_t sz[4] = {0};
+//   if (uart_read_exact(id, uart_fd, sz, 4, SIZE_POLLS, SIZE_POLL_US) < 0)
+//     {
+//       goto cleanup;
+//     }
+
+//   uint32_t img_size = (uint32_t)sz[0] |
+//                       ((uint32_t)sz[1] << 8) |
+//                       ((uint32_t)sz[2] << 16) |
+//                       ((uint32_t)sz[3] << 24);
+
+//   cam_log("[CAM %d] JPEG size = %lu B\n", id, (unsigned long)img_size);
+//   if (img_size == 0 || img_size > IMG_BUF_SIZE)
+//     {
+//       goto cleanup;
+//     }
+
+//   uint8_t ml[2] = {0};
+//   if (uart_read_exact(id, uart_fd, ml, 2, SIZE_POLLS, SIZE_POLL_US) < 0)
+//     {
+//       goto cleanup;
+//     }
+
+//   uint16_t meta_len = (uint16_t)ml[0] | ((uint16_t)ml[1] << 8);
+//   if (meta_len == 0 || meta_len >= META_BUF_SIZE)
+//     {
+//       goto cleanup;
+//     }
+
+//   memset(ctx->meta_buf, 0, META_BUF_SIZE);
+//   if (uart_read_exact(id, uart_fd, (uint8_t *)ctx->meta_buf,
+//                       (int)meta_len, SIZE_POLLS, SIZE_POLL_US) < 0)
+//     {
+//       goto cleanup;
+//     }
+//   cam_log("[CAM %d] meta = \"%s\"\n", id, ctx->meta_buf);
+
+//   memset(ctx->image_buf, 0, img_size);
+//   if (uart_read_image_payload(id, uart_fd, ctx->image_buf, img_size, 3000) < 0)
+//     {
+//       goto cleanup;
+//     }
+
+//   cam_log("[CAM %d] JPEG header: %02X %02X %02X | trailer: %02X %02X\n",
+//           id, ctx->image_buf[0], ctx->image_buf[1], ctx->image_buf[2],
+//           ctx->image_buf[img_size - 2], ctx->image_buf[img_size - 1]);
+
+//   /* Push metadata chunk into ring buffer */
+//   struct image_chunk_s mc;
+//   memset(&mc, 0, sizeof(mc));
+//   memcpy(mc.data, ctx->meta_buf, meta_len);
+//   mc.len      = meta_len;
+//   mc.frame_id = (uint16_t)id;
+//   mc.is_last  = 0;
+//   mc.is_meta  = 1;
+//   rb_push(cam_idx, &mc);
+
+//   /* Push all JPEG payload chunks into ring buffer */
+//   uint32_t total = (img_size + CHUNK_SIZE - 1) / CHUNK_SIZE;
+//   for (uint32_t ci = 0; ci < total; ci++)
+//     {
+//       uint32_t off = ci * CHUNK_SIZE;
+//       uint32_t len = img_size - off;
+//       if (len > CHUNK_SIZE)
+//         {
+//           len = CHUNK_SIZE;
+//         }
+
+//       struct image_chunk_s dc;
+//       memset(&dc, 0, sizeof(dc));
+//       memcpy(dc.data, &ctx->image_buf[off], len);
+//       dc.len      = (uint16_t)len;
+//       dc.frame_id = (uint16_t)id;
+//       dc.is_last  = (ci == total - 1) ? 1 : 0;
+//       dc.is_meta  = 0;
+//       rb_push(cam_idx, &dc);
+//     }
+
+//   ctx->capture_ok = true;
+//   cam_log("[CAM %d] Stored %lu bytes in ring buffer — READY\n",
+//           id, (unsigned long)img_size);
+
+//   if (id == 1)
+//     {
+//       read_piggybacked_report(id, uart_fd);
+//     }
+// cleanup:
+//   if (uart_fd >= 0)
+//     {
+//       close(uart_fd);
+//     }
+//   return NULL;
+// }
+
+// int camera_MSN2_main(int argc, char *argv[])
+// {
+//   cam_log("\n================ DUAL CAMERA MSN2 START ================\n");
+
+//   camera_ctx_t cam1_ctx = {
+//     .camera_id  = 1,
+//     .uart_dev   = "/dev/ttyS1",
+//     .image_buf  = g_cam1_img_buf,
+//     .capture_ok = false
+//   };
+
+//   camera_ctx_t cam2_ctx = {
+//     .camera_id  = 2,
+//     .uart_dev   = "/dev/ttyS4",
+//     .image_buf  = g_cam2_img_buf,
+//     .capture_ok = false
+//   };
+
+//   /* Reset barrier state for this capture cycle */
+//   pthread_mutex_lock(&g_sync_mtx);
+//   g_hs_done     = 0;
+//   g_rgb_last_id = 0;
+//   g_assigned_id = 0;
+//   pthread_mutex_unlock(&g_sync_mtx);
+
+//   pthread_t thread1, thread2;
+//   pthread_attr_t attr;
+//   pthread_attr_init(&attr);
+//   pthread_attr_setstacksize(&attr, 4096);
+
+//   int ret1 = pthread_create(&thread1, &attr, camera_worker_thread, &cam1_ctx);
+//   int ret2 = pthread_create(&thread2, &attr, camera_worker_thread, &cam2_ctx);
+//   pthread_attr_destroy(&attr);
+
+//   if (ret1 == 0)
+//     {
+//       pthread_join(thread1, NULL);
+//     }
+//   else
+//     {
+//       cam_log("[MAIN] Failed to spawn Camera 1 thread: %d\n", ret1);
+//     }
+
+//   if (ret2 == 0)
+//     {
+//       pthread_join(thread2, NULL);
+//     }
+//   else
+//     {
+//       cam_log("[MAIN] Failed to spawn Camera 2 thread: %d\n", ret2);
+//     }
+
+//   /* Format final 2-line report:
+//    * Line 1: blur:... clea:... clou:... over:... unde:... nir:<cnt>/<bytes>B
+//    * Line 2: <total> <seq_chars>
+//    */
+//   if (cam1_ctx.capture_ok && cam2_ctx.capture_ok)
+//     {
+//       int nir_cnt = 0;
+//       unsigned long nir_bytes = 0;
+//       const char *p_ntot = strstr(cam2_ctx.meta_buf, "_NTOT:");
+//       if (p_ntot != NULL)
+//         {
+//           sscanf(p_ntot + 6, "%d/%luB", &nir_cnt, &nir_bytes);
+//         }
+
+//       while (g_cached_report_len > 0 &&
+//              (g_cached_report[g_cached_report_len - 1] == '\n' ||
+//               g_cached_report[g_cached_report_len - 1] == '\r'))
+//         {
+//           g_cached_report[--g_cached_report_len] = '\0';
+//         }
+
+//       char seq_chars[128] = "";
+//       char *sep = strchr(g_cached_report, '|');
+//       if (sep != NULL)
+//         {
+//           *sep = '\0';
+//           strncpy(seq_chars, sep + 1, sizeof(seq_chars) - 1);
+//           seq_chars[sizeof(seq_chars) - 1] = '\0';
+//           g_cached_report_len = (size_t)(sep - g_cached_report);
+//         }
+
+//       if (g_cached_report_len < sizeof(g_cached_report) - 1)
+//         {
+//           int added = snprintf(
+//               g_cached_report + g_cached_report_len,
+//               sizeof(g_cached_report) - g_cached_report_len,
+//               " nir:%d/%luB\n%lu %s\n",
+//               nir_cnt,
+//               nir_bytes,
+//               (unsigned long)g_assigned_id,
+//               seq_chars);
+//           if (added > 0)
+//             {
+//               size_t rem = sizeof(g_cached_report) - 1 - g_cached_report_len;
+//               g_cached_report_len += ((size_t)added < rem) ? (size_t)added : rem;
+//             }
+//         }
+//     }
+
+//   /* Give Hello subscriber time to finish printing CAM 1 and CAM 2 hex dumps */
+//   sleep(10);
+
+//   cam_log("\n================ DUAL CAMERA MSN2 DONE ================\n");
+//   return 0;
+// }worked v77
+// #include <nuttx/config.h>
+// #include <stdio.h>
+// #include <stdarg.h>
+// #include <stdint.h>
+// #include <stdlib.h>
+// #include <stdbool.h>
+// #include <string.h>
+// #include <unistd.h>
+// #include <fcntl.h>
+// #include <errno.h>
+// #include <termios.h>
+// #include <pthread.h>
+// #include <poll.h>
+// #include <time.h>
+// #include <nuttx/arch.h>
+// #include "ring_buffer.h"
+// #include <arch/board/board.h>
+// #include "stm32_gpio.h"
+
+// extern int stm32_configgpio(uint32_t cfgset);
+// extern void stm32_gpiowrite(uint32_t pinset, bool value);
+// extern bool stm32_gpioread(uint32_t pinset);
+
+// #define CMD_HANDSHAKE 0x01
+// #define CMD_CAPTURE   0x02
+// #define CMD_FETCH     0x03
+// #define ACK_BYTE      0xAA
+
+// #define IMG_BUF_SIZE  (16000u)
+// #define META_BUF_SIZE (128u)
+
+// #define HANDSHAKE_TRIES 5
+// #define HANDSHAKE_POLLS 20
+// #define ACK_POLLS       300
+// #define ACK_POLL_US     10000
+// #define SIZE_POLLS      300
+// #define SIZE_POLL_US    10000
+
+// typedef struct
+// {
+//   int camera_id;
+//   const char *uart_dev;
+//   uint8_t *image_buf;
+//   char meta_buf[META_BUF_SIZE];
+//   uint32_t reported_last_id;
+//   bool capture_ok;
+// } camera_ctx_t;
+
+// extern char   g_cached_report[384];
+// extern size_t g_cached_report_len;
+// extern volatile uint32_t g_fetch_pair_id;
+
+// static pthread_mutex_t g_sync_mtx    = PTHREAD_MUTEX_INITIALIZER;
+// static pthread_cond_t  g_sync_cond   = PTHREAD_COND_INITIALIZER;
+// static int             g_hs_done     = 0;
+// static uint32_t        g_rgb_last_id = 0;
+// static uint32_t        g_assigned_id = 0;
+
+// static void cam_log(const char *fmt, ...)
+// {
+//   va_list ap;
+//   pthread_mutex_lock(&g_console_mutex);
+//   va_start(ap, fmt);
+//   vfprintf(stderr, fmt, ap);
+//   va_end(ap);
+//   fflush(stderr);
+//   pthread_mutex_unlock(&g_console_mutex);
+// }
+
+// static void rb_push(int cam_index, const struct image_chunk_s *c)
+// {
+//   while (1)
+//     {
+//       pthread_mutex_lock(&g_rb_mutex);
+//       int res = rb_write(cam_index, c);
+//       pthread_mutex_unlock(&g_rb_mutex);
+
+//       if (res == 0)
+//         {
+//           break;
+//         }
+//       usleep(500);
+//     }
+// }
+
+// static void uart_write_byte(int fd, uint8_t v)
+// {
+//   if (fd >= 0)
+//     {
+//       write(fd, &v, 1);
+//     }
+// }
+
+// static void uart_write_bytes(int fd, const uint8_t *buf, size_t len)
+// {
+//   if (fd < 0)
+//     {
+//       return;
+//     }
+//   size_t sent = 0;
+//   while (sent < len)
+//     {
+//       ssize_t n = write(fd, buf + sent, len - sent);
+//       if (n > 0)
+//         {
+//           sent += (size_t)n;
+//         }
+//       else
+//         {
+//           usleep(1000);
+//         }
+//     }
+// }
+
+// static int uart_read_byte(int fd, uint8_t *v, int retries, int delay_us)
+// {
+//   for (int t = 0; t < retries; t++)
+//     {
+//       if (read(fd, v, 1) == 1)
+//         {
+//           return 0;
+//         }
+//       if (delay_us > 0)
+//         {
+//           usleep(delay_us);
+//         }
+//     }
+//   return -1;
+// }
+
+// static int uart_read_exact(int id, int fd, uint8_t *buf, int len,
+//                            int retries, int delay_us)
+// {
+//   for (int i = 0; i < len; i++)
+//     {
+//       if (uart_read_byte(fd, &buf[i], retries, delay_us) < 0)
+//         {
+//           cam_log("[CAM %d] uart_read_exact timeout at byte %d/%d\n",
+//                   id, i, len);
+//           return -1;
+//         }
+//     }
+//   return 0;
+// }
+
+// static int uart_read_image_payload(int id, int fd, uint8_t *buf,
+//                                    uint32_t size, int timeout_ms)
+// {
+//   uint32_t total = 0;
+//   struct pollfd pfd;
+
+//   pfd.fd     = fd;
+//   pfd.events = POLLIN;
+
+//   while (total < size)
+//     {
+//       pfd.revents = 0;
+//       int pret = poll(&pfd, 1, timeout_ms);
+//       if (pret > 0 && (pfd.revents & POLLIN))
+//         {
+//           ssize_t n = read(fd, buf + total, size - total);
+//           if (n > 0)
+//             {
+//               total += (uint32_t)n;
+//             }
+//         }
+//       else if (pret == 0)
+//         {
+//           cam_log("[CAM %d] UART payload timeout at byte %lu/%lu\n",
+//                   id, (unsigned long)total, (unsigned long)size);
+//           return -1;
+//         }
+//       else if (errno != EINTR)
+//         {
+//           return -1;
+//         }
+//     }
+//   return 0;
+// }
+
+// static void uart_flush(int fd)
+// {
+//   if (fd < 0)
+//     {
+//       return;
+//     }
+//   uint8_t d;
+//   while (read(fd, &d, 1) == 1)
+//     ;
+//   tcflush(fd, TCIFLUSH);
+// }
+
+// static void uart_configure(int id, int fd)
+// {
+//   struct termios t;
+//   tcgetattr(fd, &t);
+//   cfsetispeed(&t, B115200);
+//   cfsetospeed(&t, B115200);
+//   t.c_cflag     = CS8 | CREAD | CLOCAL;
+//   t.c_iflag     = 0;
+//   t.c_oflag     = 0;
+//   t.c_lflag     = 0;
+//   t.c_cc[VMIN]  = 0;
+//   t.c_cc[VTIME] = 0;
+//   tcsetattr(fd, TCSANOW, &t);
+//   cam_log("[CAM %d][UART] Configured 115200 8N1 non-blocking\n", id);
+// }
+
+// static int uart_handshake(int id, int fd, uint32_t *out_last_id)
+// {
+//   uint8_t rx;
+
+//   uart_flush(fd);
+
+//   for (int attempt = 0; attempt < HANDSHAKE_TRIES; attempt++)
+//     {
+//       uart_write_byte(fd, CMD_HANDSHAKE);
+//       cam_log("[CAM %d] TX handshake attempt %d\n", id, attempt + 1);
+
+//       for (int p = 0; p < HANDSHAKE_POLLS; p++)
+//         {
+//           if (uart_read_byte(fd, &rx, 1, 0) == 0 && rx == ACK_BYTE)
+//             {
+//               if (id == 1)
+//                 {
+//                   uint8_t id_bytes[4] = {0};
+//                   if (uart_read_exact(id, fd, id_bytes, 4, 50, 10000) == 0)
+//                     {
+//                       *out_last_id = (uint32_t)id_bytes[0]
+//                                    | ((uint32_t)id_bytes[1] << 8)
+//                                    | ((uint32_t)id_bytes[2] << 16)
+//                                    | ((uint32_t)id_bytes[3] << 24);
+//                       uart_flush(fd);
+//                       cam_log("[CAM 1][UART] HANDSHAKE OK (LAST_ID=%lu)\n",
+//                               (unsigned long)*out_last_id);
+//                       return 0;
+//                     }
+//                 }
+//               else
+//                 {
+//                   *out_last_id = 0;
+//                   uart_flush(fd);
+//                   cam_log("[CAM %d][UART] HANDSHAKE OK\n", id);
+//                   return 0;
+//                 }
+//             }
+//           usleep(100000);
+//         }
+//     }
+
+//   cam_log("[CAM %d][UART] HANDSHAKE FAILED\n", id);
+//   return -1;
+// }
+
+// static void read_piggybacked_report(int id, int uart_fd)
+// {
+//   uint8_t hdr[6] = {0};
+//   if (uart_read_exact(id, uart_fd, hdr, 6, SIZE_POLLS, SIZE_POLL_US) < 0)
+//     {
+//       cam_log("[CAM %d REPORT] No piggybacked report header\n", id);
+//       return;
+//     }
+
+//   uint32_t rep_len  = (uint32_t)hdr[0]
+//                     | ((uint32_t)hdr[1] << 8)
+//                     | ((uint32_t)hdr[2] << 16)
+//                     | ((uint32_t)hdr[3] << 24);
+//   uint16_t meta_len = (uint16_t)hdr[4] | ((uint16_t)hdr[5] << 8);
+
+//   char meta_buf[32] = {0};
+//   if (meta_len == 0 || meta_len >= sizeof(meta_buf))
+//     {
+//       cam_log("[CAM %d REPORT] Invalid meta_len %u\n", id, meta_len);
+//       return;
+//     }
+
+//   if (uart_read_exact(id, uart_fd, (uint8_t *)meta_buf,
+//                       (int)meta_len, SIZE_POLLS, SIZE_POLL_US) < 0)
+//     {
+//       return;
+//     }
+
+//   if (rep_len == 0 || rep_len >= sizeof(g_cached_report) - 32)
+//     {
+//       cam_log("[CAM %d REPORT] Invalid rep_len %lu\n",
+//               id, (unsigned long)rep_len);
+//       return;
+//     }
+
+//   memset(g_cached_report, 0, sizeof(g_cached_report));
+//   if (uart_read_image_payload(id, uart_fd, (uint8_t *)g_cached_report,
+//                               rep_len, 2000) == 0)
+//     {
+//       g_cached_report[rep_len] = '\0';
+//       g_cached_report_len = (size_t)rep_len;
+//       cam_log("[CAM %d REPORT] Cached Line 1 (%lu B, %s) in F4 RAM\n",
+//               id, (unsigned long)g_cached_report_len, meta_buf);
+//     }
+// }
+
+// static uint8_t g_cam1_img_buf[IMG_BUF_SIZE];
+// static uint8_t g_cam2_img_buf[IMG_BUF_SIZE];
+
+// static void *camera_worker_thread(void *arg)
+// {
+//   camera_ctx_t *ctx = (camera_ctx_t *)arg;
+//   int id            = ctx->camera_id;
+//   int cam_idx       = id - 1;
+//   ctx->capture_ok   = false;
+
+//   int uart_fd = open(ctx->uart_dev, O_RDWR | O_NOCTTY | O_NONBLOCK);
+//   if (uart_fd < 0)
+//     {
+//       cam_log("[CAM %d] UART open failed (%s): %s\n",
+//               id, ctx->uart_dev, strerror(errno));
+//       return NULL;
+//     }
+//   uart_configure(id, uart_fd);
+//   uart_flush(uart_fd);
+
+//   if (uart_handshake(id, uart_fd, &ctx->reported_last_id) < 0)
+//     {
+//       goto cleanup;
+//     }
+
+//   uint8_t cmd_code = CMD_CAPTURE;
+//   uint32_t seq_id  = 0;
+
+//   if (g_fetch_pair_id > 0)
+//     {
+//       cmd_code = CMD_FETCH;
+//       seq_id   = g_fetch_pair_id;
+//     }
+//   else
+//     {
+//       pthread_mutex_lock(&g_sync_mtx);
+//       if (id == 1)
+//         {
+//           g_rgb_last_id = ctx->reported_last_id;
+//         }
+//       g_hs_done++;
+//       if (g_hs_done < 2)
+//         {
+//           struct timespec ts;
+//           clock_gettime(CLOCK_REALTIME, &ts);
+//           ts.tv_sec += 6;
+//           pthread_cond_timedwait(&g_sync_cond, &g_sync_mtx, &ts);
+//         }
+
+//       if (g_assigned_id == 0)
+//         {
+//           g_assigned_id = g_rgb_last_id + 1;
+//           pthread_cond_broadcast(&g_sync_cond);
+//         }
+//       seq_id = g_assigned_id;
+//       pthread_mutex_unlock(&g_sync_mtx);
+//     }
+
+//   uart_flush(uart_fd);
+
+//   uint8_t cmd_pkt[5] = {
+//     cmd_code,
+//     (uint8_t)(seq_id & 0xFF),
+//     (uint8_t)((seq_id >> 8) & 0xFF),
+//     (uint8_t)((seq_id >> 16) & 0xFF),
+//     (uint8_t)((seq_id >> 24) & 0xFF)
+//   };
+//   uart_write_bytes(uart_fd, cmd_pkt, sizeof(cmd_pkt));
+//   cam_log("[CAM %d] %s (ID=%04lu) sent — waiting ACK...\n",
+//           id, (cmd_code == CMD_FETCH) ? "CMD_FETCH" : "CMD_CAPTURE",
+//           (unsigned long)seq_id);
+
+//   uint8_t ack = 0;
+//   int got_ack = 0;
+//   for (int t = 0; t < ACK_POLLS; t++)
+//     {
+//       if (uart_read_byte(uart_fd, &ack, 1, 0) == 0)
+//         {
+//           if (ack == ACK_BYTE)
+//             {
+//               got_ack = 1;
+//               break;
+//             }
+//           else if (ack == 0xFF)
+//             {
+//               cam_log("[CAM %d] File ID=%04lu not found on OpenMV flash (NACK)\n",
+//                       id, (unsigned long)seq_id);
+//               goto cleanup;
+//             }
+//         }
+//       usleep(ACK_POLL_US);
+//     }
+//   if (!got_ack)
+//     {
+//       cam_log("[CAM %d] ACK timeout (last byte 0x%02X)\n", id, ack);
+//       goto cleanup;
+//     }
+//   cam_log("[CAM %d] ACK OK\n", id);
+
+//   uint8_t sz[4] = {0};
+//   if (uart_read_exact(id, uart_fd, sz, 4, SIZE_POLLS, SIZE_POLL_US) < 0)
+//     {
+//       goto cleanup;
+//     }
+
+//   uint32_t img_size = (uint32_t)sz[0] |
+//                       ((uint32_t)sz[1] << 8) |
+//                       ((uint32_t)sz[2] << 16) |
+//                       ((uint32_t)sz[3] << 24);
+
+//   cam_log("[CAM %d] JPEG size = %lu B\n", id, (unsigned long)img_size);
+//   if (img_size == 0 || img_size > IMG_BUF_SIZE)
+//     {
+//       goto cleanup;
+//     }
+
+//   uint8_t ml[2] = {0};
+//   if (uart_read_exact(id, uart_fd, ml, 2, SIZE_POLLS, SIZE_POLL_US) < 0)
+//     {
+//       goto cleanup;
+//     }
+
+//   uint16_t meta_len = (uint16_t)ml[0] | ((uint16_t)ml[1] << 8);
+//   if (meta_len == 0 || meta_len >= META_BUF_SIZE)
+//     {
+//       goto cleanup;
+//     }
+
+//   memset(ctx->meta_buf, 0, META_BUF_SIZE);
+//   if (uart_read_exact(id, uart_fd, (uint8_t *)ctx->meta_buf,
+//                       (int)meta_len, SIZE_POLLS, SIZE_POLL_US) < 0)
+//     {
+//       goto cleanup;
+//     }
+//   cam_log("[CAM %d] meta = \"%s\"\n", id, ctx->meta_buf);
+
+//   memset(ctx->image_buf, 0, img_size);
+//   if (uart_read_image_payload(id, uart_fd, ctx->image_buf, img_size, 3000) < 0)
+//     {
+//       goto cleanup;
+//     }
+
+//   cam_log("[CAM %d] JPEG header: %02X %02X %02X | trailer: %02X %02X\n",
+//           id, ctx->image_buf[0], ctx->image_buf[1], ctx->image_buf[2],
+//           ctx->image_buf[img_size - 2], ctx->image_buf[img_size - 1]);
+
+//   struct image_chunk_s mc;
+//   memset(&mc, 0, sizeof(mc));
+//   memcpy(mc.data, ctx->meta_buf, meta_len);
+//   mc.len      = meta_len;
+//   mc.frame_id = (uint16_t)id;
+//   mc.is_last  = 0;
+//   mc.is_meta  = 1;
+//   rb_push(cam_idx, &mc);
+
+//   uint32_t total = (img_size + CHUNK_SIZE - 1) / CHUNK_SIZE;
+//   for (uint32_t ci = 0; ci < total; ci++)
+//     {
+//       uint32_t off = ci * CHUNK_SIZE;
+//       uint32_t len = img_size - off;
+//       if (len > CHUNK_SIZE)
+//         {
+//           len = CHUNK_SIZE;
+//         }
+
+//       struct image_chunk_s dc;
+//       memset(&dc, 0, sizeof(dc));
+//       memcpy(dc.data, &ctx->image_buf[off], len);
+//       dc.len      = (uint16_t)len;
+//       dc.frame_id = (uint16_t)id;
+//       dc.is_last  = (ci == total - 1) ? 1 : 0;
+//       dc.is_meta  = 0;
+//       rb_push(cam_idx, &dc);
+//     }
+
+//   ctx->capture_ok = true;
+//   cam_log("[CAM %d] Stored %lu bytes in ring buffer — READY\n",
+//           id, (unsigned long)img_size);
+
+//   if (id == 1 && g_fetch_pair_id == 0)
+//     {
+//       read_piggybacked_report(id, uart_fd);
+//     }
+
+// cleanup:
+//   if (uart_fd >= 0)
+//     {
+//       close(uart_fd);
+//     }
+//   return NULL;
+// }
+
+// int camera_MSN2_main(int argc, char *argv[])
+// {
+//   if (g_fetch_pair_id > 0)
+//     {
+//       cam_log("\n============ DUAL CAMERA MSN2 FETCH (ID=%04lu) ============\n",
+//               (unsigned long)g_fetch_pair_id);
+//     }
+//   else
+//     {
+//       cam_log("\n================ DUAL CAMERA MSN2 START ================\n");
+//     }
+
+//   camera_ctx_t cam1_ctx = {
+//     .camera_id  = 1,
+//     .uart_dev   = "/dev/ttyS1",
+//     .image_buf  = g_cam1_img_buf,
+//     .capture_ok = false
+//   };
+
+//   camera_ctx_t cam2_ctx = {
+//     .camera_id  = 2,
+//     .uart_dev   = "/dev/ttyS4",
+//     .image_buf  = g_cam2_img_buf,
+//     .capture_ok = false
+//   };
+
+//   pthread_mutex_lock(&g_sync_mtx);
+//   g_hs_done     = 0;
+//   g_rgb_last_id = 0;
+//   g_assigned_id = 0;
+//   pthread_mutex_unlock(&g_sync_mtx);
+
+//   pthread_t thread1, thread2;
+//   pthread_attr_t attr;
+//   pthread_attr_init(&attr);
+//   pthread_attr_setstacksize(&attr, 4096);
+
+//   int ret1 = pthread_create(&thread1, &attr, camera_worker_thread, &cam1_ctx);
+//   int ret2 = pthread_create(&thread2, &attr, camera_worker_thread, &cam2_ctx);
+//   pthread_attr_destroy(&attr);
+
+//   if (ret1 == 0)
+//     {
+//       pthread_join(thread1, NULL);
+//     }
+//   else
+//     {
+//       cam_log("[MAIN] Failed to spawn Camera 1 thread: %d\n", ret1);
+//     }
+
+//   if (ret2 == 0)
+//     {
+//       pthread_join(thread2, NULL);
+//     }
+//   else
+//     {
+//       cam_log("[MAIN] Failed to spawn Camera 2 thread: %d\n", ret2);
+//     }
+
+//   if (g_fetch_pair_id == 0 && cam1_ctx.capture_ok && cam2_ctx.capture_ok)
+//     {
+//       int nir_cnt = 0;
+//       unsigned long nir_bytes = 0;
+//       const char *p_ntot = strstr(cam2_ctx.meta_buf, "_NTOT:");
+//       if (p_ntot != NULL)
+//         {
+//           sscanf(p_ntot + 6, "%d/%luB", &nir_cnt, &nir_bytes);
+//         }
+
+//       while (g_cached_report_len > 0 &&
+//              (g_cached_report[g_cached_report_len - 1] == '\n' ||
+//               g_cached_report[g_cached_report_len - 1] == '\r'))
+//         {
+//           g_cached_report[--g_cached_report_len] = '\0';
+//         }
+
+//       char seq_chars[256] = "";
+//       char *sep = strchr(g_cached_report, '|');
+//       if (sep != NULL)
+//         {
+//           *sep = '\0';
+//           strncpy(seq_chars, sep + 1, sizeof(seq_chars) - 1);
+//           seq_chars[sizeof(seq_chars) - 1] = '\0';
+//           g_cached_report_len = (size_t)(sep - g_cached_report);
+//         }
+
+//       if (g_cached_report_len < sizeof(g_cached_report) - 1)
+//         {
+//           int added = snprintf(
+//               g_cached_report + g_cached_report_len,
+//               sizeof(g_cached_report) - g_cached_report_len,
+//               " nir:%d/%luB\n%lu %s\n",
+//               nir_cnt,
+//               nir_bytes,
+//               (unsigned long)g_assigned_id,
+//               seq_chars);
+//           if (added > 0)
+//             {
+//               size_t rem = sizeof(g_cached_report) - 1 - g_cached_report_len;
+//               g_cached_report_len += ((size_t)added < rem) ? (size_t)added : rem;
+//             }
+//         }
+//     }
+
+//   sleep(10);
+
+//   cam_log("\n================ DUAL CAMERA MSN2 DONE ================\n");
+//   return 0;
+// }worked v88
+// #include <nuttx/config.h>
+// #include <stdio.h>
+// #include <stdarg.h>
+// #include <stdint.h>
+// #include <stdlib.h>
+// #include <stdbool.h>
+// #include <string.h>
+// #include <unistd.h>
+// #include <fcntl.h>
+// #include <errno.h>
+// #include <termios.h>
+// #include <pthread.h>
+// #include <poll.h>
+// #include <time.h>
+// #include <nuttx/arch.h>
+// #include "ring_buffer.h"
+// #include <arch/board/board.h>
+// #include "stm32_gpio.h"
+
+// #define CMD_HANDSHAKE 0x01
+// #define CMD_CAPTURE   0x02
+// #define CMD_FETCH     0x03
+// #define ACK_BYTE      0xAA
+
+// #define IMG_BUF_SIZE  (16000u)
+// #define META_BUF_SIZE (128u)
+
+// #define HANDSHAKE_TRIES 5
+// #define HANDSHAKE_POLLS 20
+// #define ACK_POLLS       300
+// #define ACK_POLL_US     10000
+// #define SIZE_POLLS      300
+// #define SIZE_POLL_US    10000
+
+// typedef struct
+// {
+//   int camera_id;
+//   const char *uart_dev;
+//   uint8_t *image_buf;
+//   char meta_buf[META_BUF_SIZE];
+//   uint32_t reported_last_id;
+//   bool capture_ok;
+// } camera_ctx_t;
+
+// extern void build_128b_report_packet(const char *text);
+// extern volatile uint32_t g_fetch_pair_id;
+
+// static char   g_raw_rgb_report[256];
+// static size_t g_raw_rgb_report_len = 0;
+
+// static pthread_mutex_t g_sync_mtx    = PTHREAD_MUTEX_INITIALIZER;
+// static pthread_cond_t  g_sync_cond   = PTHREAD_COND_INITIALIZER;
+// static int             g_hs_done     = 0;
+// static uint32_t        g_rgb_last_id = 0;
+// static uint32_t        g_assigned_id = 0;
+
+// static void cam_log(const char *fmt, ...)
+// {
+//   va_list ap;
+//   pthread_mutex_lock(&g_console_mutex);
+//   va_start(ap, fmt);
+//   vfprintf(stderr, fmt, ap);
+//   va_end(ap);
+//   fflush(stderr);
+//   pthread_mutex_unlock(&g_console_mutex);
+// }
+
+// static void rb_push(int cam_index, const struct image_chunk_s *c)
+// {
+//   while (1)
+//     {
+//       pthread_mutex_lock(&g_rb_mutex);
+//       int res = rb_write(cam_index, c);
+//       pthread_mutex_unlock(&g_rb_mutex);
+
+//       if (res == 0)
+//         {
+//           break;
+//         }
+//       usleep(500);
+//     }
+// }
+
+// static void uart_write_byte(int fd, uint8_t v)
+// {
+//   if (fd >= 0)
+//     {
+//       write(fd, &v, 1);
+//     }
+// }
+
+// static void uart_write_bytes(int fd, const uint8_t *buf, size_t len)
+// {
+//   if (fd < 0)
+//     {
+//       return;
+//     }
+//   size_t sent = 0;
+//   while (sent < len)
+//     {
+//       ssize_t n = write(fd, buf + sent, len - sent);
+//       if (n > 0)
+//         {
+//           sent += (size_t)n;
+//         }
+//       else
+//         {
+//           usleep(1000);
+//         }
+//     }
+// }
+
+// static int uart_read_byte(int fd, uint8_t *v, int retries, int delay_us)
+// {
+//   for (int t = 0; t < retries; t++)
+//     {
+//       if (read(fd, v, 1) == 1)
+//         {
+//           return 0;
+//         }
+//       if (delay_us > 0)
+//         {
+//           usleep(delay_us);
+//         }
+//     }
+//   return -1;
+// }
+
+// static int uart_read_exact(int id, int fd, uint8_t *buf, int len,
+//                            int retries, int delay_us)
+// {
+//   for (int i = 0; i < len; i++)
+//     {
+//       if (uart_read_byte(fd, &buf[i], retries, delay_us) < 0)
+//         {
+//           cam_log("[CAM %d] uart_read_exact timeout at byte %d/%d\n",
+//                   id, i, len);
+//           return -1;
+//         }
+//     }
+//   return 0;
+// }
+
+// static int uart_read_image_payload(int id, int fd, uint8_t *buf,
+//                                    uint32_t size, int timeout_ms)
+// {
+//   uint32_t total = 0;
+//   struct pollfd pfd;
+
+//   pfd.fd     = fd;
+//   pfd.events = POLLIN;
+
+//   while (total < size)
+//     {
+//       pfd.revents = 0;
+//       int pret = poll(&pfd, 1, timeout_ms);
+//       if (pret > 0 && (pfd.revents & POLLIN))
+//         {
+//           ssize_t n = read(fd, buf + total, size - total);
+//           if (n > 0)
+//             {
+//               total += (uint32_t)n;
+//             }
+//         }
+//       else if (pret == 0)
+//         {
+//           cam_log("[CAM %d] UART payload timeout at byte %lu/%lu\n",
+//                   id, (unsigned long)total, (unsigned long)size);
+//           return -1;
+//         }
+//       else if (errno != EINTR)
+//         {
+//           return -1;
+//         }
+//     }
+//   return 0;
+// }
+
+// static void uart_flush(int fd)
+// {
+//   if (fd < 0)
+//     {
+//       return;
+//     }
+//   uint8_t d;
+//   while (read(fd, &d, 1) == 1)
+//     ;
+//   tcflush(fd, TCIFLUSH);
+// }
+
+// static void uart_configure(int id, int fd)
+// {
+//   struct termios t;
+//   tcgetattr(fd, &t);
+//   cfsetispeed(&t, B115200);
+//   cfsetospeed(&t, B115200);
+//   t.c_cflag     = CS8 | CREAD | CLOCAL;
+//   t.c_iflag     = 0;
+//   t.c_oflag     = 0;
+//   t.c_lflag     = 0;
+//   t.c_cc[VMIN]  = 0;
+//   t.c_cc[VTIME] = 0;
+//   tcsetattr(fd, TCSANOW, &t);
+//   cam_log("[CAM %d][UART] Configured 115200 8N1 non-blocking\n", id);
+// }
+
+// static int uart_handshake(int id, int fd, uint32_t *out_last_id)
+// {
+//   uint8_t rx;
+
+//   uart_flush(fd);
+
+//   for (int attempt = 0; attempt < HANDSHAKE_TRIES; attempt++)
+//     {
+//       uart_write_byte(fd, CMD_HANDSHAKE);
+//       cam_log("[CAM %d] TX handshake attempt %d\n", id, attempt + 1);
+
+//       for (int p = 0; p < HANDSHAKE_POLLS; p++)
+//         {
+//           if (uart_read_byte(fd, &rx, 1, 0) == 0 && rx == ACK_BYTE)
+//             {
+//               if (id == 1)
+//                 {
+//                   uint8_t id_bytes[4] = {0};
+//                   if (uart_read_exact(id, fd, id_bytes, 4, 50, 10000) == 0)
+//                     {
+//                       *out_last_id = (uint32_t)id_bytes[0]
+//                                    | ((uint32_t)id_bytes[1] << 8)
+//                                    | ((uint32_t)id_bytes[2] << 16)
+//                                    | ((uint32_t)id_bytes[3] << 24);
+//                       uart_flush(fd);
+//                       cam_log("[CAM 1][UART] HANDSHAKE OK (LAST_ID=%lu)\n",
+//                               (unsigned long)*out_last_id);
+//                       return 0;
+//                     }
+//                 }
+//               else
+//                 {
+//                   *out_last_id = 0;
+//                   uart_flush(fd);
+//                   cam_log("[CAM %d][UART] HANDSHAKE OK\n", id);
+//                   return 0;
+//                 }
+//             }
+//           usleep(100000);
+//         }
+//     }
+
+//   cam_log("[CAM %d][UART] HANDSHAKE FAILED\n", id);
+//   return -1;
+// }
+
+// static void read_piggybacked_report(int id, int uart_fd)
+// {
+//   uint8_t hdr[6] = {0};
+//   if (uart_read_exact(id, uart_fd, hdr, 6, SIZE_POLLS, SIZE_POLL_US) < 0)
+//     {
+//       cam_log("[CAM %d REPORT] No piggybacked report header\n", id);
+//       return;
+//     }
+
+//   uint32_t rep_len  = (uint32_t)hdr[0]
+//                     | ((uint32_t)hdr[1] << 8)
+//                     | ((uint32_t)hdr[2] << 16)
+//                     | ((uint32_t)hdr[3] << 24);
+//   uint16_t meta_len = (uint16_t)hdr[4] | ((uint16_t)hdr[5] << 8);
+
+//   char meta_buf[32] = {0};
+//   if (meta_len == 0 || meta_len >= sizeof(meta_buf))
+//     {
+//       cam_log("[CAM %d REPORT] Invalid meta_len %u\n", id, meta_len);
+//       return;
+//     }
+
+//   if (uart_read_exact(id, uart_fd, (uint8_t *)meta_buf,
+//                       (int)meta_len, SIZE_POLLS, SIZE_POLL_US) < 0)
+//     {
+//       return;
+//     }
+
+//   if (rep_len == 0 || rep_len >= sizeof(g_raw_rgb_report) - 1)
+//     {
+//       cam_log("[CAM %d REPORT] Invalid rep_len %lu\n",
+//               id, (unsigned long)rep_len);
+//       return;
+//     }
+
+//   memset(g_raw_rgb_report, 0, sizeof(g_raw_rgb_report));
+//   if (uart_read_image_payload(id, uart_fd, (uint8_t *)g_raw_rgb_report,
+//                               rep_len, 2000) == 0)
+//     {
+//       g_raw_rgb_report[rep_len] = '\0';
+//       g_raw_rgb_report_len = (size_t)rep_len;
+//       cam_log("[CAM %d REPORT] Read RGB Line 1 (%lu B, %s)\n",
+//               id, (unsigned long)g_raw_rgb_report_len, meta_buf);
+//     }
+// }
+
+// static uint8_t g_cam1_img_buf[IMG_BUF_SIZE];
+// static uint8_t g_cam2_img_buf[IMG_BUF_SIZE];
+
+// static void *camera_worker_thread(void *arg)
+// {
+//   camera_ctx_t *ctx = (camera_ctx_t *)arg;
+//   int id            = ctx->camera_id;
+//   int cam_idx       = id - 1;
+//   ctx->capture_ok   = false;
+
+//   int uart_fd = open(ctx->uart_dev, O_RDWR | O_NOCTTY | O_NONBLOCK);
+//   if (uart_fd < 0)
+//     {
+//       cam_log("[CAM %d] UART open failed (%s): %s\n",
+//               id, ctx->uart_dev, strerror(errno));
+//       return NULL;
+//     }
+//   uart_configure(id, uart_fd);
+//   uart_flush(uart_fd);
+
+//   if (uart_handshake(id, uart_fd, &ctx->reported_last_id) < 0)
+//     {
+//       goto cleanup;
+//     }
+
+//   uint8_t cmd_code = CMD_CAPTURE;
+//   uint32_t seq_id  = 0;
+
+//   if (g_fetch_pair_id > 0)
+//     {
+//       cmd_code = CMD_FETCH;
+//       seq_id   = g_fetch_pair_id;
+//     }
+//   else
+//     {
+//       pthread_mutex_lock(&g_sync_mtx);
+//       if (id == 1)
+//         {
+//           g_rgb_last_id = ctx->reported_last_id;
+//         }
+//       g_hs_done++;
+//       if (g_hs_done < 2)
+//         {
+//           struct timespec ts;
+//           clock_gettime(CLOCK_REALTIME, &ts);
+//           ts.tv_sec += 6;
+//           pthread_cond_timedwait(&g_sync_cond, &g_sync_mtx, &ts);
+//         }
+
+//       if (g_assigned_id == 0)
+//         {
+//           g_assigned_id = g_rgb_last_id + 1;
+//           pthread_cond_broadcast(&g_sync_cond);
+//         }
+//       seq_id = g_assigned_id;
+//       pthread_mutex_unlock(&g_sync_mtx);
+//     }
+
+//   uart_flush(uart_fd);
+
+//   uint8_t cmd_pkt[5] = {
+//     cmd_code,
+//     (uint8_t)(seq_id & 0xFF),
+//     (uint8_t)((seq_id >> 8) & 0xFF),
+//     (uint8_t)((seq_id >> 16) & 0xFF),
+//     (uint8_t)((seq_id >> 24) & 0xFF)
+//   };
+//   uart_write_bytes(uart_fd, cmd_pkt, sizeof(cmd_pkt));
+//   cam_log("[CAM %d] %s (ID=%04lu) sent — waiting ACK...\n",
+//           id, (cmd_code == CMD_FETCH) ? "CMD_FETCH" : "CMD_CAPTURE",
+//           (unsigned long)seq_id);
+
+//   uint8_t ack = 0;
+//   int got_ack = 0;
+//   for (int t = 0; t < ACK_POLLS; t++)
+//     {
+//       if (uart_read_byte(uart_fd, &ack, 1, 0) == 0)
+//         {
+//           if (ack == ACK_BYTE)
+//             {
+//               got_ack = 1;
+//               break;
+//             }
+//           else if (ack == 0xFF)
+//             {
+//               cam_log("[CAM %d] File ID=%04lu not found on OpenMV flash (NACK)\n",
+//                       id, (unsigned long)seq_id);
+//               goto cleanup;
+//             }
+//         }
+//       usleep(ACK_POLL_US);
+//     }
+//   if (!got_ack)
+//     {
+//       cam_log("[CAM %d] ACK timeout (last byte 0x%02X)\n", id, ack);
+//       goto cleanup;
+//     }
+//   cam_log("[CAM %d] ACK OK\n", id);
+
+//   uint8_t sz[4] = {0};
+//   if (uart_read_exact(id, uart_fd, sz, 4, SIZE_POLLS, SIZE_POLL_US) < 0)
+//     {
+//       goto cleanup;
+//     }
+
+//   uint32_t img_size = (uint32_t)sz[0] |
+//                       ((uint32_t)sz[1] << 8) |
+//                       ((uint32_t)sz[2] << 16) |
+//                       ((uint32_t)sz[3] << 24);
+
+//   cam_log("[CAM %d] JPEG size = %lu B\n", id, (unsigned long)img_size);
+//   if (img_size == 0 || img_size > IMG_BUF_SIZE)
+//     {
+//       goto cleanup;
+//     }
+
+//   uint8_t ml[2] = {0};
+//   if (uart_read_exact(id, uart_fd, ml, 2, SIZE_POLLS, SIZE_POLL_US) < 0)
+//     {
+//       goto cleanup;
+//     }
+
+//   uint16_t meta_len = (uint16_t)ml[0] | ((uint16_t)ml[1] << 8);
+//   if (meta_len == 0 || meta_len >= META_BUF_SIZE)
+//     {
+//       goto cleanup;
+//     }
+
+//   memset(ctx->meta_buf, 0, META_BUF_SIZE);
+//   if (uart_read_exact(id, uart_fd, (uint8_t *)ctx->meta_buf,
+//                       (int)meta_len, SIZE_POLLS, SIZE_POLL_US) < 0)
+//     {
+//       goto cleanup;
+//     }
+//   cam_log("[CAM %d] meta = \"%s\"\n", id, ctx->meta_buf);
+
+//   memset(ctx->image_buf, 0, img_size);
+//   if (uart_read_image_payload(id, uart_fd, ctx->image_buf, img_size, 3000) < 0)
+//     {
+//       goto cleanup;
+//     }
+
+//   cam_log("[CAM %d] JPEG header: %02X %02X %02X | trailer: %02X %02X\n",
+//           id, ctx->image_buf[0], ctx->image_buf[1], ctx->image_buf[2],
+//           ctx->image_buf[img_size - 2], ctx->image_buf[img_size - 1]);
+
+//   struct image_chunk_s mc;
+//   memset(&mc, 0, sizeof(mc));
+//   memcpy(mc.data, ctx->meta_buf, meta_len);
+//   mc.len      = meta_len;
+//   mc.frame_id = (uint16_t)id;
+//   mc.is_last  = 0;
+//   mc.is_meta  = 1;
+//   rb_push(cam_idx, &mc);
+
+//   uint32_t total = (img_size + CHUNK_SIZE - 1) / CHUNK_SIZE;
+//   for (uint32_t ci = 0; ci < total; ci++)
+//     {
+//       uint32_t off = ci * CHUNK_SIZE;
+//       uint32_t len = img_size - off;
+//       if (len > CHUNK_SIZE)
+//         {
+//           len = CHUNK_SIZE;
+//         }
+
+//       struct image_chunk_s dc;
+//       memset(&dc, 0, sizeof(dc));
+//       memcpy(dc.data, &ctx->image_buf[off], len);
+//       dc.len      = (uint16_t)len;
+//       dc.frame_id = (uint16_t)id;
+//       dc.is_last  = (ci == total - 1) ? 1 : 0;
+//       dc.is_meta  = 0;
+//       rb_push(cam_idx, &dc);
+//     }
+
+//   ctx->capture_ok = true;
+//   cam_log("[CAM %d] Stored %lu bytes in ring buffer — READY\n",
+//           id, (unsigned long)img_size);
+
+//   if (id == 1 && g_fetch_pair_id == 0)
+//     {
+//       read_piggybacked_report(id, uart_fd);
+//     }
+
+// cleanup:
+//   if (uart_fd >= 0)
+//     {
+//       close(uart_fd);
+//     }
+//   return NULL;
+// }
+
+// int camera_MSN2_main(int argc, char *argv[])
+// {
+//   (void)argc;
+//   (void)argv;
+
+//   if (g_fetch_pair_id > 0)
+//     {
+//       cam_log("\n============ DUAL CAMERA MSN2 FETCH (ID=%04lu) ============\n",
+//               (unsigned long)g_fetch_pair_id);
+//     }
+//   else
+//     {
+//       cam_log("\n================ DUAL CAMERA MSN2 START ================\n");
+//     }
+
+//   camera_ctx_t cam1_ctx = {
+//     .camera_id  = 1,
+//     .uart_dev   = "/dev/ttyS1",
+//     .image_buf  = g_cam1_img_buf,
+//     .capture_ok = false
+//   };
+
+//   camera_ctx_t cam2_ctx = {
+//     .camera_id  = 2,
+//     .uart_dev   = "/dev/ttyS4",
+//     .image_buf  = g_cam2_img_buf,
+//     .capture_ok = false
+//   };
+
+//   pthread_mutex_lock(&g_sync_mtx);
+//   g_hs_done     = 0;
+//   g_rgb_last_id = 0;
+//   g_assigned_id = 0;
+//   pthread_mutex_unlock(&g_sync_mtx);
+
+//   pthread_t thread1, thread2;
+//   pthread_attr_t attr;
+//   pthread_attr_init(&attr);
+//   pthread_attr_setstacksize(&attr, 4096);
+
+//   int ret1 = pthread_create(&thread1, &attr, camera_worker_thread, &cam1_ctx);
+//   int ret2 = pthread_create(&thread2, &attr, camera_worker_thread, &cam2_ctx);
+//   pthread_attr_destroy(&attr);
+
+//   if (ret1 == 0)
+//     {
+//       pthread_join(thread1, NULL);
+//     }
+//   else
+//     {
+//       cam_log("[MAIN] Failed to spawn Camera 1 thread: %d\n", ret1);
+//     }
+
+//   if (ret2 == 0)
+//     {
+//       pthread_join(thread2, NULL);
+//     }
+//   else
+//     {
+//       cam_log("[MAIN] Failed to spawn Camera 2 thread: %d\n", ret2);
+//     }
+
+//   if (g_fetch_pair_id == 0 && cam1_ctx.capture_ok && cam2_ctx.capture_ok)
+//     {
+//       int nir_cnt = 0;
+//       unsigned long nir_bytes = 0;
+//       const char *p_ntot = strstr(cam2_ctx.meta_buf, "_NTOT:");
+//       if (p_ntot != NULL)
+//         {
+//           sscanf(p_ntot + 6, "%d/%luB", &nir_cnt, &nir_bytes);
+//         }
+
+//       while (g_raw_rgb_report_len > 0 &&
+//              (g_raw_rgb_report[g_raw_rgb_report_len - 1] == '\n' ||
+//               g_raw_rgb_report[g_raw_rgb_report_len - 1] == '\r'))
+//         {
+//           g_raw_rgb_report[--g_raw_rgb_report_len] = '\0';
+//         }
+
+//       char seq_chars[256] = "";
+//       char *sep = strchr(g_raw_rgb_report, '|');
+//       if (sep != NULL)
+//         {
+//           *sep = '\0';
+//           strncpy(seq_chars, sep + 1, sizeof(seq_chars) - 1);
+//           seq_chars[sizeof(seq_chars) - 1] = '\0';
+//         }
+
+//       char full_report[256] = {0};
+//       int prefix_len = snprintf(
+//           full_report,
+//           sizeof(full_report),
+//           "%sn:%d/%lu\n%lu",
+//           g_raw_rgb_report,
+//           nir_cnt,
+//           nir_bytes,
+//           (unsigned long)g_assigned_id);
+
+//       if (prefix_len > 0 && prefix_len < 116)
+//         {
+//           size_t avail = 116 - (size_t)prefix_len;
+//           size_t slen  = strlen(seq_chars);
+//           const char *seq_ptr = (slen > avail)
+//                               ? (seq_chars + (slen - avail))
+//                               : seq_chars;
+//           strncat(full_report, seq_ptr, avail);
+//         }
+
+//       build_128b_report_packet(full_report);
+//     }
+
+//   sleep(10);
+
+//   cam_log("\n================ DUAL CAMERA MSN2 DONE ================\n");
+//   return 0;
+// } no delete sequence
+// #include <nuttx/config.h>
+// #include <stdio.h>
+// #include <stdarg.h>
+// #include <stdint.h>
+// #include <stdlib.h>
+// #include <stdbool.h>
+// #include <string.h>
+// #include <unistd.h>
+// #include <fcntl.h>
+// #include <errno.h>
+// #include <termios.h>
+// #include <pthread.h>
+// #include <poll.h>
+// #include <time.h>
+// #include <nuttx/arch.h>
+// #include "ring_buffer.h"
+// #include <arch/board/board.h>
+// #include "stm32_gpio.h"
+
+// #define CMD_HANDSHAKE 0x01
+// #define CMD_CAPTURE   0x02
+// #define CMD_FETCH     0x03
+// #define CMD_ERASE     0x04
+// #define ACK_BYTE      0xAA
+
+// #define IMG_BUF_SIZE  (16000u)
+// #define META_BUF_SIZE (128u)
+
+// #define HANDSHAKE_TRIES 5
+// #define HANDSHAKE_POLLS 20
+// #define ACK_POLLS       500
+// #define ACK_POLL_US     10000
+// #define SIZE_POLLS      300
+// #define SIZE_POLL_US    10000
+
+// typedef struct
+// {
+//   int camera_id;
+//   const char *uart_dev;
+//   uint8_t *image_buf;
+//   char meta_buf[META_BUF_SIZE];
+//   uint32_t reported_last_id;
+//   bool capture_ok;
+// } camera_ctx_t;
+
+// extern void build_128b_report_packet(const char *text);
+// extern volatile uint32_t g_fetch_pair_id;
+// extern volatile bool     g_erase_all_flag;
+
+// static char   g_raw_rgb_report[256];
+// static size_t g_raw_rgb_report_len = 0;
+
+// static pthread_mutex_t g_sync_mtx    = PTHREAD_MUTEX_INITIALIZER;
+// static pthread_cond_t  g_sync_cond   = PTHREAD_COND_INITIALIZER;
+// static int             g_hs_done     = 0;
+// static uint32_t        g_rgb_last_id = 0;
+// static uint32_t        g_assigned_id = 0;
+
+// static void cam_log(const char *fmt, ...)
+// {
+//   va_list ap;
+//   pthread_mutex_lock(&g_console_mutex);
+//   va_start(ap, fmt);
+//   vfprintf(stderr, fmt, ap);
+//   va_end(ap);
+//   fflush(stderr);
+//   pthread_mutex_unlock(&g_console_mutex);
+// }
+
+// static void rb_push(int cam_index, const struct image_chunk_s *c)
+// {
+//   while (1)
+//     {
+//       pthread_mutex_lock(&g_rb_mutex);
+//       int res = rb_write(cam_index, c);
+//       pthread_mutex_unlock(&g_rb_mutex);
+
+//       if (res == 0)
+//         {
+//           break;
+//         }
+//       usleep(500);
+//     }
+// }
+
+// static void uart_write_byte(int fd, uint8_t v)
+// {
+//   if (fd >= 0)
+//     {
+//       write(fd, &v, 1);
+//     }
+// }
+
+// static void uart_write_bytes(int fd, const uint8_t *buf, size_t len)
+// {
+//   if (fd < 0)
+//     {
+//       return;
+//     }
+//   size_t sent = 0;
+//   while (sent < len)
+//     {
+//       ssize_t n = write(fd, buf + sent, len - sent);
+//       if (n > 0)
+//         {
+//           sent += (size_t)n;
+//         }
+//       else
+//         {
+//           usleep(1000);
+//         }
+//     }
+// }
+
+// static int uart_read_byte(int fd, uint8_t *v, int retries, int delay_us)
+// {
+//   for (int t = 0; t < retries; t++)
+//     {
+//       if (read(fd, v, 1) == 1)
+//         {
+//           return 0;
+//         }
+//       if (delay_us > 0)
+//         {
+//           usleep(delay_us);
+//         }
+//     }
+//   return -1;
+// }
+
+// static int uart_read_exact(int id, int fd, uint8_t *buf, int len,
+//                            int retries, int delay_us)
+// {
+//   for (int i = 0; i < len; i++)
+//     {
+//       if (uart_read_byte(fd, &buf[i], retries, delay_us) < 0)
+//         {
+//           cam_log("[CAM %d] uart_read_exact timeout at byte %d/%d\n",
+//                   id, i, len);
+//           return -1;
+//         }
+//     }
+//   return 0;
+// }
+
+// static int uart_read_image_payload(int id, int fd, uint8_t *buf,
+//                                    uint32_t size, int timeout_ms)
+// {
+//   uint32_t total = 0;
+//   struct pollfd pfd;
+
+//   pfd.fd     = fd;
+//   pfd.events = POLLIN;
+
+//   while (total < size)
+//     {
+//       pfd.revents = 0;
+//       int pret = poll(&pfd, 1, timeout_ms);
+//       if (pret > 0 && (pfd.revents & POLLIN))
+//         {
+//           ssize_t n = read(fd, buf + total, size - total);
+//           if (n > 0)
+//             {
+//               total += (uint32_t)n;
+//             }
+//         }
+//       else if (pret == 0)
+//         {
+//           cam_log("[CAM %d] UART payload timeout at byte %lu/%lu\n",
+//                   id, (unsigned long)total, (unsigned long)size);
+//           return -1;
+//         }
+//       else if (errno != EINTR)
+//         {
+//           return -1;
+//         }
+//     }
+//   return 0;
+// }
+
+// static void uart_flush(int fd)
+// {
+//   if (fd < 0)
+//     {
+//       return;
+//     }
+//   uint8_t d;
+//   while (read(fd, &d, 1) == 1)
+//     ;
+//   tcflush(fd, TCIFLUSH);
+// }
+
+// static void uart_configure(int id, int fd)
+// {
+//   struct termios t;
+//   tcgetattr(fd, &t);
+//   cfsetispeed(&t, B115200);
+//   cfsetospeed(&t, B115200);
+//   t.c_cflag     = CS8 | CREAD | CLOCAL;
+//   t.c_iflag     = 0;
+//   t.c_oflag     = 0;
+//   t.c_lflag     = 0;
+//   t.c_cc[VMIN]  = 0;
+//   t.c_cc[VTIME] = 0;
+//   tcsetattr(fd, TCSANOW, &t);
+//   cam_log("[CAM %d][UART] Configured 115200 8N1 non-blocking\n", id);
+// }
+
+// static int uart_handshake(int id, int fd, uint32_t *out_last_id)
+// {
+//   uint8_t rx;
+
+//   uart_flush(fd);
+
+//   for (int attempt = 0; attempt < HANDSHAKE_TRIES; attempt++)
+//     {
+//       uart_write_byte(fd, CMD_HANDSHAKE);
+//       cam_log("[CAM %d] TX handshake attempt %d\n", id, attempt + 1);
+
+//       for (int p = 0; p < HANDSHAKE_POLLS; p++)
+//         {
+//           if (uart_read_byte(fd, &rx, 1, 0) == 0 && rx == ACK_BYTE)
+//             {
+//               if (id == 1)
+//                 {
+//                   uint8_t id_bytes[4] = {0};
+//                   if (uart_read_exact(id, fd, id_bytes, 4, 50, 10000) == 0)
+//                     {
+//                       *out_last_id = (uint32_t)id_bytes[0]
+//                                    | ((uint32_t)id_bytes[1] << 8)
+//                                    | ((uint32_t)id_bytes[2] << 16)
+//                                    | ((uint32_t)id_bytes[3] << 24);
+//                       uart_flush(fd);
+//                       cam_log("[CAM 1][UART] HANDSHAKE OK (LAST_ID=%lu)\n",
+//                               (unsigned long)*out_last_id);
+//                       return 0;
+//                     }
+//                 }
+//               else
+//                 {
+//                   *out_last_id = 0;
+//                   uart_flush(fd);
+//                   cam_log("[CAM %d][UART] HANDSHAKE OK\n", id);
+//                   return 0;
+//                 }
+//             }
+//           usleep(100000);
+//         }
+//     }
+
+//   cam_log("[CAM %d][UART] HANDSHAKE FAILED\n", id);
+//   return -1;
+// }
+
+// static void read_piggybacked_report(int id, int uart_fd)
+// {
+//   uint8_t hdr[6] = {0};
+//   if (uart_read_exact(id, uart_fd, hdr, 6, SIZE_POLLS, SIZE_POLL_US) < 0)
+//     {
+//       cam_log("[CAM %d REPORT] No piggybacked report header\n", id);
+//       return;
+//     }
+
+//   uint32_t rep_len  = (uint32_t)hdr[0]
+//                     | ((uint32_t)hdr[1] << 8)
+//                     | ((uint32_t)hdr[2] << 16)
+//                     | ((uint32_t)hdr[3] << 24);
+//   uint16_t meta_len = (uint16_t)hdr[4] | ((uint16_t)hdr[5] << 8);
+
+//   char meta_buf[32] = {0};
+//   if (meta_len == 0 || meta_len >= sizeof(meta_buf))
+//     {
+//       cam_log("[CAM %d REPORT] Invalid meta_len %u\n", id, meta_len);
+//       return;
+//     }
+
+//   if (uart_read_exact(id, uart_fd, (uint8_t *)meta_buf,
+//                       (int)meta_len, SIZE_POLLS, SIZE_POLL_US) < 0)
+//     {
+//       return;
+//     }
+
+//   if (rep_len == 0 || rep_len >= sizeof(g_raw_rgb_report) - 1)
+//     {
+//       cam_log("[CAM %d REPORT] Invalid rep_len %lu\n",
+//               id, (unsigned long)rep_len);
+//       return;
+//     }
+
+//   memset(g_raw_rgb_report, 0, sizeof(g_raw_rgb_report));
+//   if (uart_read_image_payload(id, uart_fd, (uint8_t *)g_raw_rgb_report,
+//                               rep_len, 2000) == 0)
+//     {
+//       g_raw_rgb_report[rep_len] = '\0';
+//       g_raw_rgb_report_len = (size_t)rep_len;
+//       cam_log("[CAM %d REPORT] Read RGB Line 1 (%lu B, %s)\n",
+//               id, (unsigned long)g_raw_rgb_report_len, meta_buf);
+//     }
+// }
+
+// static uint8_t g_cam1_img_buf[IMG_BUF_SIZE];
+// static uint8_t g_cam2_img_buf[IMG_BUF_SIZE];
+
+// static void *camera_worker_thread(void *arg)
+// {
+//   camera_ctx_t *ctx = (camera_ctx_t *)arg;
+//   int id            = ctx->camera_id;
+//   int cam_idx       = id - 1;
+//   ctx->capture_ok   = false;
+
+//   int uart_fd = open(ctx->uart_dev, O_RDWR | O_NOCTTY | O_NONBLOCK);
+//   if (uart_fd < 0)
+//     {
+//       cam_log("[CAM %d] UART open failed (%s): %s\n",
+//               id, ctx->uart_dev, strerror(errno));
+//       return NULL;
+//     }
+//   uart_configure(id, uart_fd);
+//   uart_flush(uart_fd);
+
+//   if (uart_handshake(id, uart_fd, &ctx->reported_last_id) < 0)
+//     {
+//       goto cleanup;
+//     }
+
+//   /* Handle 0xCD Remote Flash Erase */
+//   if (g_erase_all_flag)
+//     {
+//       uart_flush(uart_fd);
+//       uart_write_byte(uart_fd, CMD_ERASE);
+//       cam_log("[CAM %d] CMD_ERASE (0x04) sent — waiting ACK...\n", id);
+
+//       uint8_t ack = 0;
+//       int got_ack = 0;
+//       for (int t = 0; t < ACK_POLLS; t++)
+//         {
+//           if (uart_read_byte(uart_fd, &ack, 1, 0) == 0 && ack == ACK_BYTE)
+//             {
+//               got_ack = 1;
+//               break;
+//             }
+//           usleep(ACK_POLL_US);
+//         }
+
+//       if (got_ack)
+//         {
+//           ctx->capture_ok = true;
+//           cam_log("[CAM %d] Erase complete (ACK OK)\n", id);
+//         }
+//       else
+//         {
+//           cam_log("[CAM %d] Erase ACK timeout (last byte 0x%02X)\n", id, ack);
+//         }
+//       goto cleanup;
+//     }
+
+//   uint8_t cmd_code = CMD_CAPTURE;
+//   uint32_t seq_id  = 0;
+
+//   if (g_fetch_pair_id > 0)
+//     {
+//       cmd_code = CMD_FETCH;
+//       seq_id   = g_fetch_pair_id;
+//     }
+//   else
+//     {
+//       pthread_mutex_lock(&g_sync_mtx);
+//       if (id == 1)
+//         {
+//           g_rgb_last_id = ctx->reported_last_id;
+//         }
+//       g_hs_done++;
+//       if (g_hs_done < 2)
+//         {
+//           struct timespec ts;
+//           clock_gettime(CLOCK_REALTIME, &ts);
+//           ts.tv_sec += 6;
+//           pthread_cond_timedwait(&g_sync_cond, &g_sync_mtx, &ts);
+//         }
+
+//       if (g_assigned_id == 0)
+//         {
+//           g_assigned_id = g_rgb_last_id + 1;
+//           pthread_cond_broadcast(&g_sync_cond);
+//         }
+//       seq_id = g_assigned_id;
+//       pthread_mutex_unlock(&g_sync_mtx);
+//     }
+
+//   uart_flush(uart_fd);
+
+//   uint8_t cmd_pkt[5] = {
+//     cmd_code,
+//     (uint8_t)(seq_id & 0xFF),
+//     (uint8_t)((seq_id >> 8) & 0xFF),
+//     (uint8_t)((seq_id >> 16) & 0xFF),
+//     (uint8_t)((seq_id >> 24) & 0xFF)
+//   };
+//   uart_write_bytes(uart_fd, cmd_pkt, sizeof(cmd_pkt));
+//   cam_log("[CAM %d] %s (ID=%04lu) sent — waiting ACK...\n",
+//           id, (cmd_code == CMD_FETCH) ? "CMD_FETCH" : "CMD_CAPTURE",
+//           (unsigned long)seq_id);
+
+//   uint8_t ack = 0;
+//   int got_ack = 0;
+//   for (int t = 0; t < ACK_POLLS; t++)
+//     {
+//       if (uart_read_byte(uart_fd, &ack, 1, 0) == 0)
+//         {
+//           if (ack == ACK_BYTE)
+//             {
+//               got_ack = 1;
+//               break;
+//             }
+//           else if (ack == 0xFF)
+//             {
+//               cam_log("[CAM %d] File ID=%04lu not found on OpenMV flash (NACK)\n",
+//                       id, (unsigned long)seq_id);
+//               goto cleanup;
+//             }
+//         }
+//       usleep(ACK_POLL_US);
+//     }
+//   if (!got_ack)
+//     {
+//       cam_log("[CAM %d] ACK timeout (last byte 0x%02X)\n", id, ack);
+//       goto cleanup;
+//     }
+//   cam_log("[CAM %d] ACK OK\n", id);
+
+//   uint8_t sz[4] = {0};
+//   if (uart_read_exact(id, uart_fd, sz, 4, SIZE_POLLS, SIZE_POLL_US) < 0)
+//     {
+//       goto cleanup;
+//     }
+
+//   uint32_t img_size = (uint32_t)sz[0] |
+//                       ((uint32_t)sz[1] << 8) |
+//                       ((uint32_t)sz[2] << 16) |
+//                       ((uint32_t)sz[3] << 24);
+
+//   cam_log("[CAM %d] JPEG size = %lu B\n", id, (unsigned long)img_size);
+//   if (img_size == 0 || img_size > IMG_BUF_SIZE)
+//     {
+//       goto cleanup;
+//     }
+
+//   uint8_t ml[2] = {0};
+//   if (uart_read_exact(id, uart_fd, ml, 2, SIZE_POLLS, SIZE_POLL_US) < 0)
+//     {
+//       goto cleanup;
+//     }
+
+//   uint16_t meta_len = (uint16_t)ml[0] | ((uint16_t)ml[1] << 8);
+//   if (meta_len == 0 || meta_len >= META_BUF_SIZE)
+//     {
+//       goto cleanup;
+//     }
+
+//   memset(ctx->meta_buf, 0, META_BUF_SIZE);
+//   if (uart_read_exact(id, uart_fd, (uint8_t *)ctx->meta_buf,
+//                       (int)meta_len, SIZE_POLLS, SIZE_POLL_US) < 0)
+//     {
+//       goto cleanup;
+//     }
+//   cam_log("[CAM %d] meta = \"%s\"\n", id, ctx->meta_buf);
+
+//   memset(ctx->image_buf, 0, img_size);
+//   if (uart_read_image_payload(id, uart_fd, ctx->image_buf, img_size, 3000) < 0)
+//     {
+//       goto cleanup;
+//     }
+
+//   cam_log("[CAM %d] JPEG header: %02X %02X %02X | trailer: %02X %02X\n",
+//           id, ctx->image_buf[0], ctx->image_buf[1], ctx->image_buf[2],
+//           ctx->image_buf[img_size - 2], ctx->image_buf[img_size - 1]);
+
+//   struct image_chunk_s mc;
+//   memset(&mc, 0, sizeof(mc));
+//   memcpy(mc.data, ctx->meta_buf, meta_len);
+//   mc.len      = meta_len;
+//   mc.frame_id = (uint16_t)id;
+//   mc.is_last  = 0;
+//   mc.is_meta  = 1;
+//   rb_push(cam_idx, &mc);
+
+//   uint32_t total = (img_size + CHUNK_SIZE - 1) / CHUNK_SIZE;
+//   for (uint32_t ci = 0; ci < total; ci++)
+//     {
+//       uint32_t off = ci * CHUNK_SIZE;
+//       uint32_t len = img_size - off;
+//       if (len > CHUNK_SIZE)
+//         {
+//           len = CHUNK_SIZE;
+//         }
+
+//       struct image_chunk_s dc;
+//       memset(&dc, 0, sizeof(dc));
+//       memcpy(dc.data, &ctx->image_buf[off], len);
+//       dc.len      = (uint16_t)len;
+//       dc.frame_id = (uint16_t)id;
+//       dc.is_last  = (ci == total - 1) ? 1 : 0;
+//       dc.is_meta  = 0;
+//       rb_push(cam_idx, &dc);
+//     }
+
+//   ctx->capture_ok = true;
+//   cam_log("[CAM %d] Stored %lu bytes in ring buffer — READY\n",
+//           id, (unsigned long)img_size);
+
+//   if (id == 1 && g_fetch_pair_id == 0)
+//     {
+//       read_piggybacked_report(id, uart_fd);
+//     }
+
+// cleanup:
+//   if (uart_fd >= 0)
+//     {
+//       close(uart_fd);
+//     }
+//   return NULL;
+// }
+
+// int camera_MSN2_main(int argc, char *argv[])
+// {
+//   (void)argc;
+//   (void)argv;
+
+//   if (g_erase_all_flag)
+//     {
+//       cam_log("\n================ DUAL CAMERA MSN2 ERASE ================\n");
+//     }
+//   else if (g_fetch_pair_id > 0)
+//     {
+//       cam_log("\n============ DUAL CAMERA MSN2 FETCH (ID=%04lu) ============\n",
+//               (unsigned long)g_fetch_pair_id);
+//     }
+//   else
+//     {
+//       cam_log("\n================ DUAL CAMERA MSN2 START ================\n");
+//     }
+
+//   camera_ctx_t cam1_ctx = {
+//     .camera_id  = 1,
+//     .uart_dev   = "/dev/ttyS1",
+//     .image_buf  = g_cam1_img_buf,
+//     .capture_ok = false
+//   };
+
+//   camera_ctx_t cam2_ctx = {
+//     .camera_id  = 2,
+//     .uart_dev   = "/dev/ttyS4",
+//     .image_buf  = g_cam2_img_buf,
+//     .capture_ok = false
+//   };
+
+//   pthread_mutex_lock(&g_sync_mtx);
+//   g_hs_done     = 0;
+//   g_rgb_last_id = 0;
+//   g_assigned_id = 0;
+//   pthread_mutex_unlock(&g_sync_mtx);
+
+//   pthread_t thread1, thread2;
+//   pthread_attr_t attr;
+//   pthread_attr_init(&attr);
+//   pthread_attr_setstacksize(&attr, 4096);
+
+//   int ret1 = pthread_create(&thread1, &attr, camera_worker_thread, &cam1_ctx);
+//   int ret2 = pthread_create(&thread2, &attr, camera_worker_thread, &cam2_ctx);
+//   pthread_attr_destroy(&attr);
+
+//   if (ret1 == 0)
+//     {
+//       pthread_join(thread1, NULL);
+//     }
+//   else
+//     {
+//       cam_log("[MAIN] Failed to spawn Camera 1 thread: %d\n", ret1);
+//     }
+
+//   if (ret2 == 0)
+//     {
+//       pthread_join(thread2, NULL);
+//     }
+//   else
+//     {
+//       cam_log("[MAIN] Failed to spawn Camera 2 thread: %d\n", ret2);
+//     }
+
+//   if (g_erase_all_flag)
+//     {
+//       if (cam1_ctx.capture_ok && cam2_ctx.capture_ok)
+//         {
+//           g_raw_rgb_report[0]  = '\0';
+//           g_raw_rgb_report_len = 0;
+//           build_128b_report_packet("b:0/0c:0/0d:0/0o:0/0u:0/0n:0/0\n0");
+//           cam_log("[MAIN] Both cameras erased — cached report reset.\n");
+//         }
+//       else
+//         {
+//           cam_log("[MAIN] Warning: erase incomplete (CAM1=%d, CAM2=%d)\n",
+//                   cam1_ctx.capture_ok, cam2_ctx.capture_ok);
+//         }
+
+//       cam_log("\n================ DUAL CAMERA MSN2 DONE ================\n");
+//       return 0;
+//     }
+
+//   if (g_fetch_pair_id == 0 && cam1_ctx.capture_ok && cam2_ctx.capture_ok)
+//     {
+//       int nir_cnt = 0;
+//       unsigned long nir_bytes = 0;
+//       const char *p_ntot = strstr(cam2_ctx.meta_buf, "_NTOT:");
+//       if (p_ntot != NULL)
+//         {
+//           sscanf(p_ntot + 6, "%d/%luB", &nir_cnt, &nir_bytes);
+//         }
+
+//       while (g_raw_rgb_report_len > 0 &&
+//              (g_raw_rgb_report[g_raw_rgb_report_len - 1] == '\n' ||
+//               g_raw_rgb_report[g_raw_rgb_report_len - 1] == '\r'))
+//         {
+//           g_raw_rgb_report[--g_raw_rgb_report_len] = '\0';
+//         }
+
+//       char seq_chars[256] = "";
+//       char *sep = strchr(g_raw_rgb_report, '|');
+//       if (sep != NULL)
+//         {
+//           *sep = '\0';
+//           strncpy(seq_chars, sep + 1, sizeof(seq_chars) - 1);
+//           seq_chars[sizeof(seq_chars) - 1] = '\0';
+//         }
+
+//       char full_report[256] = {0};
+//       int prefix_len = snprintf(
+//           full_report,
+//           sizeof(full_report),
+//           "%sn:%d/%lu\n%lu",
+//           g_raw_rgb_report,
+//           nir_cnt,
+//           nir_bytes,
+//           (unsigned long)g_assigned_id);
+
+//       if (prefix_len > 0 && prefix_len < 116)
+//         {
+//           size_t avail = 116 - (size_t)prefix_len;
+//           size_t slen  = strlen(seq_chars);
+//           const char *seq_ptr = (slen > avail)
+//                               ? (seq_chars + (slen - avail))
+//                               : seq_chars;
+//           strncat(full_report, seq_ptr, avail);
+//         }
+
+//       build_128b_report_packet(full_report);
+//     }
+
+//   sleep(10);
+
+//   cam_log("\n================ DUAL CAMERA MSN2 DONE ================\n");
+//   return 0;
+// } multiple resolution not added 
+// #include <nuttx/config.h>
+// #include <stdio.h>
+// #include <stdarg.h>
+// #include <stdint.h>
+// #include <stdlib.h>
+// #include <stdbool.h>
+// #include <string.h>
+// #include <unistd.h>
+// #include <fcntl.h>
+// #include <errno.h>
+// #include <termios.h>
+// #include <pthread.h>
+// #include <poll.h>
+// #include <time.h>
+// #include <nuttx/arch.h>
+// #include "ring_buffer.h"
+// #include <arch/board/board.h>
+// #include "stm32_gpio.h"
+
+// #define CMD_HANDSHAKE   0x01
+// #define CMD_CAPTURE     0x02
+// #define CMD_FETCH       0x03
+// #define CMD_ERASE       0x04
+// #define CMD_CAPTURE_VGA 0x05
+// #define ACK_BYTE        0xAA
+
+// #define MAX_IMG_SIZE    (65535u)
+// #define META_BUF_SIZE   (128u)
+
+// #define HANDSHAKE_TRIES 5
+// #define HANDSHAKE_POLLS 20
+// #define ACK_POLLS       500
+// #define ACK_POLL_US     10000
+// #define SIZE_POLLS      300
+// #define SIZE_POLL_US    10000
+
+// typedef struct
+// {
+//   int camera_id;
+//   const char *uart_dev;
+//   char meta_buf[META_BUF_SIZE];
+//   uint32_t reported_last_id;
+//   bool capture_ok;
+// } camera_ctx_t;
+
+// extern void build_128b_report_packet(const char *text);
+// extern volatile uint32_t g_fetch_pair_id;
+// extern volatile bool     g_erase_all_flag;
+// extern volatile bool     g_vga_mode;
+
+// static char   g_raw_rgb_report[256];
+// static size_t g_raw_rgb_report_len = 0;
+
+// static pthread_mutex_t g_sync_mtx    = PTHREAD_MUTEX_INITIALIZER;
+// static pthread_cond_t  g_sync_cond   = PTHREAD_COND_INITIALIZER;
+// static int             g_hs_done     = 0;
+// static uint32_t        g_rgb_last_id = 0;
+// static uint32_t        g_assigned_id = 0;
+
+// static void cam_log(const char *fmt, ...)
+// {
+//   va_list ap;
+//   pthread_mutex_lock(&g_console_mutex);
+//   va_start(ap, fmt);
+//   vfprintf(stderr, fmt, ap);
+//   va_end(ap);
+//   fflush(stderr);
+//   pthread_mutex_unlock(&g_console_mutex);
+// }
+
+// static void rb_push(int cam_index, const struct image_chunk_s *c)
+// {
+//   while (1)
+//     {
+//       pthread_mutex_lock(&g_rb_mutex);
+//       int res = rb_write(cam_index, c);
+//       pthread_mutex_unlock(&g_rb_mutex);
+
+//       if (res == 0)
+//         {
+//           break;
+//         }
+//       usleep(500);
+//     }
+// }
+
+// static void uart_write_byte(int fd, uint8_t v)
+// {
+//   if (fd >= 0)
+//     {
+//       write(fd, &v, 1);
+//     }
+// }
+
+// static void uart_write_bytes(int fd, const uint8_t *buf, size_t len)
+// {
+//   if (fd < 0)
+//     {
+//       return;
+//     }
+//   size_t sent = 0;
+//   while (sent < len)
+//     {
+//       ssize_t n = write(fd, buf + sent, len - sent);
+//       if (n > 0)
+//         {
+//           sent += (size_t)n;
+//         }
+//       else
+//         {
+//           usleep(1000);
+//         }
+//     }
+// }
+
+// static int uart_read_byte(int fd, uint8_t *v, int retries, int delay_us)
+// {
+//   for (int t = 0; t < retries; t++)
+//     {
+//       if (read(fd, v, 1) == 1)
+//         {
+//           return 0;
+//         }
+//       if (delay_us > 0)
+//         {
+//           usleep(delay_us);
+//         }
+//     }
+//   return -1;
+// }
+
+// static int uart_read_exact(int id, int fd, uint8_t *buf, int len,
+//                            int retries, int delay_us)
+// {
+//   for (int i = 0; i < len; i++)
+//     {
+//       if (uart_read_byte(fd, &buf[i], retries, delay_us) < 0)
+//         {
+//           cam_log("[CAM %d] uart_read_exact timeout at byte %d/%d\n",
+//                   id, i, len);
+//           return -1;
+//         }
+//     }
+//   return 0;
+// }
+
+// static int uart_read_image_payload(int id, int fd, uint8_t *buf,
+//                                    uint32_t size, int timeout_ms)
+// {
+//   uint32_t total = 0;
+//   struct pollfd pfd;
+
+//   pfd.fd     = fd;
+//   pfd.events = POLLIN;
+
+//   while (total < size)
+//     {
+//       pfd.revents = 0;
+//       int pret = poll(&pfd, 1, timeout_ms);
+//       if (pret > 0 && (pfd.revents & POLLIN))
+//         {
+//           ssize_t n = read(fd, buf + total, size - total);
+//           if (n > 0)
+//             {
+//               total += (uint32_t)n;
+//             }
+//         }
+//       else if (pret == 0)
+//         {
+//           cam_log("[CAM %d] UART payload timeout at byte %lu/%lu\n",
+//                   id, (unsigned long)total, (unsigned long)size);
+//           return -1;
+//         }
+//       else if (errno != EINTR)
+//         {
+//           return -1;
+//         }
+//     }
+//   return 0;
+// }
+
+// static void uart_flush(int fd)
+// {
+//   if (fd < 0)
+//     {
+//       return;
+//     }
+//   uint8_t d;
+//   while (read(fd, &d, 1) == 1)
+//     ;
+//   tcflush(fd, TCIFLUSH);
+// }
+
+// static void uart_configure(int id, int fd)
+// {
+//   struct termios t;
+//   tcgetattr(fd, &t);
+//   cfsetispeed(&t, B115200);
+//   cfsetospeed(&t, B115200);
+//   t.c_cflag     = CS8 | CREAD | CLOCAL;
+//   t.c_iflag     = 0;
+//   t.c_oflag     = 0;
+//   t.c_lflag     = 0;
+//   t.c_cc[VMIN]  = 0;
+//   t.c_cc[VTIME] = 0;
+//   tcsetattr(fd, TCSANOW, &t);
+//   cam_log("[CAM %d][UART] Configured 115200 8N1 non-blocking\n", id);
+// }
+
+// static int uart_handshake(int id, int fd, uint32_t *out_last_id)
+// {
+//   uint8_t rx;
+
+//   uart_flush(fd);
+
+//   for (int attempt = 0; attempt < HANDSHAKE_TRIES; attempt++)
+//     {
+//       uart_write_byte(fd, CMD_HANDSHAKE);
+//       cam_log("[CAM %d] TX handshake attempt %d\n", id, attempt + 1);
+
+//       for (int p = 0; p < HANDSHAKE_POLLS; p++)
+//         {
+//           if (uart_read_byte(fd, &rx, 1, 0) == 0 && rx == ACK_BYTE)
+//             {
+//               if (id == 1)
+//                 {
+//                   uint8_t id_bytes[4] = {0};
+//                   if (uart_read_exact(id, fd, id_bytes, 4, 50, 10000) == 0)
+//                     {
+//                       *out_last_id = (uint32_t)id_bytes[0]
+//                                    | ((uint32_t)id_bytes[1] << 8)
+//                                    | ((uint32_t)id_bytes[2] << 16)
+//                                    | ((uint32_t)id_bytes[3] << 24);
+//                       uart_flush(fd);
+//                       cam_log("[CAM 1][UART] HANDSHAKE OK (LAST_ID=%lu)\n",
+//                               (unsigned long)*out_last_id);
+//                       return 0;
+//                     }
+//                 }
+//               else
+//                 {
+//                   *out_last_id = 0;
+//                   uart_flush(fd);
+//                   cam_log("[CAM %d][UART] HANDSHAKE OK\n", id);
+//                   return 0;
+//                 }
+//             }
+//           usleep(100000);
+//         }
+//     }
+
+//   cam_log("[CAM %d][UART] HANDSHAKE FAILED\n", id);
+//   return -1;
+// }
+
+// static void read_piggybacked_report(int id, int uart_fd)
+// {
+//   uint8_t hdr[6] = {0};
+//   if (uart_read_exact(id, uart_fd, hdr, 6, SIZE_POLLS, SIZE_POLL_US) < 0)
+//     {
+//       cam_log("[CAM %d REPORT] No piggybacked report header\n", id);
+//       return;
+//     }
+
+//   uint32_t rep_len  = (uint32_t)hdr[0]
+//                     | ((uint32_t)hdr[1] << 8)
+//                     | ((uint32_t)hdr[2] << 16)
+//                     | ((uint32_t)hdr[3] << 24);
+//   uint16_t meta_len = (uint16_t)hdr[4] | ((uint16_t)hdr[5] << 8);
+
+//   char meta_buf[32] = {0};
+//   if (meta_len == 0 || meta_len >= sizeof(meta_buf))
+//     {
+//       cam_log("[CAM %d REPORT] Invalid meta_len %u\n", id, meta_len);
+//       return;
+//     }
+
+//   if (uart_read_exact(id, uart_fd, (uint8_t *)meta_buf,
+//                       (int)meta_len, SIZE_POLLS, SIZE_POLL_US) < 0)
+//     {
+//       return;
+//     }
+
+//   if (rep_len == 0 || rep_len >= sizeof(g_raw_rgb_report) - 1)
+//     {
+//       cam_log("[CAM %d REPORT] Invalid rep_len %lu\n",
+//               id, (unsigned long)rep_len);
+//       return;
+//     }
+
+//   memset(g_raw_rgb_report, 0, sizeof(g_raw_rgb_report));
+//   if (uart_read_image_payload(id, uart_fd, (uint8_t *)g_raw_rgb_report,
+//                               rep_len, 2000) == 0)
+//     {
+//       g_raw_rgb_report[rep_len] = '\0';
+//       g_raw_rgb_report_len = (size_t)rep_len;
+//       cam_log("[CAM %d REPORT] Read RGB Line 1 (%lu B, %s)\n",
+//               id, (unsigned long)g_raw_rgb_report_len, meta_buf);
+//     }
+// }
+
+// static void *camera_worker_thread(void *arg)
+// {
+//   camera_ctx_t *ctx = (camera_ctx_t *)arg;
+//   int id            = ctx->camera_id;
+//   int cam_idx       = id - 1;
+//   ctx->capture_ok   = false;
+
+//   int uart_fd = open(ctx->uart_dev, O_RDWR | O_NOCTTY | O_NONBLOCK);
+//   if (uart_fd < 0)
+//     {
+//       cam_log("[CAM %d] UART open failed (%s): %s\n",
+//               id, ctx->uart_dev, strerror(errno));
+//       return NULL;
+//     }
+//   uart_configure(id, uart_fd);
+//   uart_flush(uart_fd);
+
+//   if (uart_handshake(id, uart_fd, &ctx->reported_last_id) < 0)
+//     {
+//       goto cleanup;
+//     }
+
+//   /* Handle 0xCD Remote Flash Erase */
+//   if (g_erase_all_flag)
+//     {
+//       uart_flush(uart_fd);
+//       uart_write_byte(uart_fd, CMD_ERASE);
+//       cam_log("[CAM %d] CMD_ERASE (0x04) sent — waiting ACK...\n", id);
+
+//       uint8_t ack = 0;
+//       int got_ack = 0;
+//       for (int t = 0; t < ACK_POLLS; t++)
+//         {
+//           if (uart_read_byte(uart_fd, &ack, 1, 0) == 0 && ack == ACK_BYTE)
+//             {
+//               got_ack = 1;
+//               break;
+//             }
+//           usleep(ACK_POLL_US);
+//         }
+
+//       if (got_ack)
+//         {
+//           ctx->capture_ok = true;
+//           cam_log("[CAM %d] Erase complete (ACK OK)\n", id);
+//         }
+//       else
+//         {
+//           cam_log("[CAM %d] Erase ACK timeout (last byte 0x%02X)\n", id, ack);
+//         }
+//       goto cleanup;
+//     }
+
+//   uint8_t cmd_code = CMD_CAPTURE;
+//   uint32_t seq_id  = 0;
+
+//   if (g_fetch_pair_id > 0)
+//     {
+//       cmd_code = CMD_FETCH;
+//       seq_id   = g_fetch_pair_id;
+//     }
+//   else
+//     {
+//       cmd_code = g_vga_mode ? CMD_CAPTURE_VGA : CMD_CAPTURE;
+
+//       pthread_mutex_lock(&g_sync_mtx);
+//       if (id == 1)
+//         {
+//           g_rgb_last_id = ctx->reported_last_id;
+//         }
+//       g_hs_done++;
+//       if (g_hs_done < 2)
+//         {
+//           struct timespec ts;
+//           clock_gettime(CLOCK_REALTIME, &ts);
+//           ts.tv_sec += 6;
+//           pthread_cond_timedwait(&g_sync_cond, &g_sync_mtx, &ts);
+//         }
+
+//       if (g_assigned_id == 0)
+//         {
+//           g_assigned_id = g_rgb_last_id + 1;
+//           pthread_cond_broadcast(&g_sync_cond);
+//         }
+//       seq_id = g_assigned_id;
+//       pthread_mutex_unlock(&g_sync_mtx);
+//     }
+
+//   uart_flush(uart_fd);
+
+//   uint8_t cmd_pkt[5] = {
+//     cmd_code,
+//     (uint8_t)(seq_id & 0xFF),
+//     (uint8_t)((seq_id >> 8) & 0xFF),
+//     (uint8_t)((seq_id >> 16) & 0xFF),
+//     (uint8_t)((seq_id >> 24) & 0xFF)
+//   };
+//   uart_write_bytes(uart_fd, cmd_pkt, sizeof(cmd_pkt));
+
+//   const char *cmd_name = (cmd_code == CMD_FETCH)       ? "CMD_FETCH" :
+//                          (cmd_code == CMD_CAPTURE_VGA) ? "CMD_CAPTURE_VGA" :
+//                                                          "CMD_CAPTURE";
+//   cam_log("[CAM %d] %s (ID=%04lu) sent — waiting ACK...\n",
+//           id, cmd_name, (unsigned long)seq_id);
+
+//   uint8_t ack = 0;
+//   int got_ack = 0;
+//   for (int t = 0; t < ACK_POLLS; t++)
+//     {
+//       if (uart_read_byte(uart_fd, &ack, 1, 0) == 0)
+//         {
+//           if (ack == ACK_BYTE)
+//             {
+//               got_ack = 1;
+//               break;
+//             }
+//           else if (ack == 0xFF)
+//             {
+//               cam_log("[CAM %d] File ID=%04lu not found on OpenMV flash (NACK)\n",
+//                       id, (unsigned long)seq_id);
+//               goto cleanup;
+//             }
+//         }
+//       usleep(ACK_POLL_US);
+//     }
+//   if (!got_ack)
+//     {
+//       cam_log("[CAM %d] ACK timeout (last byte 0x%02X)\n", id, ack);
+//       goto cleanup;
+//     }
+//   cam_log("[CAM %d] ACK OK\n", id);
+
+//   uint8_t sz[4] = {0};
+//   if (uart_read_exact(id, uart_fd, sz, 4, SIZE_POLLS, SIZE_POLL_US) < 0)
+//     {
+//       goto cleanup;
+//     }
+
+//   uint32_t img_size = (uint32_t)sz[0] |
+//                       ((uint32_t)sz[1] << 8) |
+//                       ((uint32_t)sz[2] << 16) |
+//                       ((uint32_t)sz[3] << 24);
+
+//   cam_log("[CAM %d] JPEG size = %lu B\n", id, (unsigned long)img_size);
+//   if (img_size == 0 || img_size > MAX_IMG_SIZE)
+//     {
+//       cam_log("[CAM %d] Invalid JPEG size %lu B\n", id, (unsigned long)img_size);
+//       goto cleanup;
+//     }
+
+//   uint8_t ml[2] = {0};
+//   if (uart_read_exact(id, uart_fd, ml, 2, SIZE_POLLS, SIZE_POLL_US) < 0)
+//     {
+//       goto cleanup;
+//     }
+
+//   uint16_t meta_len = (uint16_t)ml[0] | ((uint16_t)ml[1] << 8);
+//   if (meta_len == 0 || meta_len >= META_BUF_SIZE)
+//     {
+//       goto cleanup;
+//     }
+
+//   memset(ctx->meta_buf, 0, META_BUF_SIZE);
+//   if (uart_read_exact(id, uart_fd, (uint8_t *)ctx->meta_buf,
+//                       (int)meta_len, SIZE_POLLS, SIZE_POLL_US) < 0)
+//     {
+//       goto cleanup;
+//     }
+//   cam_log("[CAM %d] meta = \"%s\"\n", id, ctx->meta_buf);
+
+//   /* Push metadata chunk first */
+//   struct image_chunk_s mc;
+//   memset(&mc, 0, sizeof(mc));
+//   memcpy(mc.data, ctx->meta_buf, meta_len);
+//   mc.len      = meta_len;
+//   mc.frame_id = (uint16_t)id;
+//   mc.is_last  = 0;
+//   mc.is_meta  = 1;
+//   rb_push(cam_idx, &mc);
+
+//   /* Stream JPEG payload in CHUNK_SIZE slices directly into ring buffer */
+//   uint32_t rem = img_size;
+//   uint32_t offset = 0;
+//   uint8_t hdr_bytes[3] = {0};
+//   uint8_t trl_bytes[2] = {0};
+
+//   while (rem > 0)
+//     {
+//       uint32_t chunk_len = (rem > CHUNK_SIZE) ? CHUNK_SIZE : rem;
+//       struct image_chunk_s dc;
+//       memset(&dc, 0, sizeof(dc));
+
+//       if (uart_read_image_payload(id, uart_fd, dc.data, chunk_len, 3000) < 0)
+//         {
+//           goto cleanup;
+//         }
+
+//       if (offset == 0 && chunk_len >= 3)
+//         {
+//           hdr_bytes[0] = dc.data[0];
+//           hdr_bytes[1] = dc.data[1];
+//           hdr_bytes[2] = dc.data[2];
+//         }
+
+//       if (rem == chunk_len && chunk_len >= 2)
+//         {
+//           trl_bytes[0] = dc.data[chunk_len - 2];
+//           trl_bytes[1] = dc.data[chunk_len - 1];
+//         }
+
+//       dc.len      = (uint16_t)chunk_len;
+//       dc.frame_id = (uint16_t)id;
+//       dc.is_last  = (rem == chunk_len) ? 1 : 0;
+//       dc.is_meta  = 0;
+//       rb_push(cam_idx, &dc);
+
+//       offset += chunk_len;
+//       rem    -= chunk_len;
+//     }
+
+//   cam_log("[CAM %d] JPEG header: %02X %02X %02X | trailer: %02X %02X\n",
+//           id, hdr_bytes[0], hdr_bytes[1], hdr_bytes[2],
+//           trl_bytes[0], trl_bytes[1]);
+
+//   ctx->capture_ok = true;
+//   cam_log("[CAM %d] Streamed %lu bytes into ring buffer — READY\n",
+//           id, (unsigned long)img_size);
+
+//   if (id == 1 && g_fetch_pair_id == 0)
+//     {
+//       read_piggybacked_report(id, uart_fd);
+//     }
+
+// cleanup:
+//   if (uart_fd >= 0)
+//     {
+//       close(uart_fd);
+//     }
+//   return NULL;
+// }
+
+// int camera_MSN2_main(int argc, char *argv[])
+// {
+//   (void)argc;
+//   (void)argv;
+
+//   if (g_erase_all_flag)
+//     {
+//       cam_log("\n================ DUAL CAMERA MSN2 ERASE ================\n");
+//     }
+//   else if (g_fetch_pair_id > 0)
+//     {
+//       cam_log("\n============ DUAL CAMERA MSN2 FETCH (ID=%04lu) ============\n",
+//               (unsigned long)g_fetch_pair_id);
+//     }
+//   else if (g_vga_mode)
+//     {
+//       cam_log("\n============== DUAL CAMERA MSN2 VGA START ==============\n");
+//     }
+//   else
+//     {
+//       cam_log("\n================ DUAL CAMERA MSN2 START ================\n");
+//     }
+
+//   camera_ctx_t cam1_ctx = {
+//     .camera_id  = 1,
+//     .uart_dev   = "/dev/ttyS1",
+//     .capture_ok = false
+//   };
+
+//   camera_ctx_t cam2_ctx = {
+//     .camera_id  = 2,
+//     .uart_dev   = "/dev/ttyS4",
+//     .capture_ok = false
+//   };
+
+//   pthread_mutex_lock(&g_sync_mtx);
+//   g_hs_done     = 0;
+//   g_rgb_last_id = 0;
+//   g_assigned_id = 0;
+//   pthread_mutex_unlock(&g_sync_mtx);
+
+//   pthread_t thread1, thread2;
+//   pthread_attr_t attr;
+//   pthread_attr_init(&attr);
+//   pthread_attr_setstacksize(&attr, 4096);
+
+//   int ret1 = pthread_create(&thread1, &attr, camera_worker_thread, &cam1_ctx);
+//   int ret2 = pthread_create(&thread2, &attr, camera_worker_thread, &cam2_ctx);
+//   pthread_attr_destroy(&attr);
+
+//   if (ret1 == 0)
+//     {
+//       pthread_join(thread1, NULL);
+//     }
+//   else
+//     {
+//       cam_log("[MAIN] Failed to spawn Camera 1 thread: %d\n", ret1);
+//     }
+
+//   if (ret2 == 0)
+//     {
+//       pthread_join(thread2, NULL);
+//     }
+//   else
+//     {
+//       cam_log("[MAIN] Failed to spawn Camera 2 thread: %d\n", ret2);
+//     }
+
+//   if (g_erase_all_flag)
+//     {
+//       if (cam1_ctx.capture_ok && cam2_ctx.capture_ok)
+//         {
+//           g_raw_rgb_report[0]  = '\0';
+//           g_raw_rgb_report_len = 0;
+//           build_128b_report_packet("b:0/0c:0/0d:0/0o:0/0u:0/0n:0/0\n0");
+//           cam_log("[MAIN] Both cameras erased — cached report reset.\n");
+//         }
+//       else
+//         {
+//           cam_log("[MAIN] Warning: erase incomplete (CAM1=%d, CAM2=%d)\n",
+//                   cam1_ctx.capture_ok, cam2_ctx.capture_ok);
+//         }
+
+//       cam_log("\n================ DUAL CAMERA MSN2 DONE ================\n");
+//       return 0;
+//     }
+
+//   if (g_fetch_pair_id == 0 && cam1_ctx.capture_ok && cam2_ctx.capture_ok)
+//     {
+//       int nir_cnt = 0;
+//       unsigned long nir_bytes = 0;
+//       const char *p_ntot = strstr(cam2_ctx.meta_buf, "_NTOT:");
+//       if (p_ntot != NULL)
+//         {
+//           sscanf(p_ntot + 6, "%d/%luB", &nir_cnt, &nir_bytes);
+//         }
+
+//       while (g_raw_rgb_report_len > 0 &&
+//              (g_raw_rgb_report[g_raw_rgb_report_len - 1] == '\n' ||
+//               g_raw_rgb_report[g_raw_rgb_report_len - 1] == '\r'))
+//         {
+//           g_raw_rgb_report[--g_raw_rgb_report_len] = '\0';
+//         }
+
+//       char seq_chars[256] = "";
+//       char *sep = strchr(g_raw_rgb_report, '|');
+//       if (sep != NULL)
+//         {
+//           *sep = '\0';
+//           strncpy(seq_chars, sep + 1, sizeof(seq_chars) - 1);
+//           seq_chars[sizeof(seq_chars) - 1] = '\0';
+//         }
+
+//       char full_report[256] = {0};
+//       int prefix_len = snprintf(
+//           full_report,
+//           sizeof(full_report),
+//           "%sn:%d/%lu\n%lu",
+//           g_raw_rgb_report,
+//           nir_cnt,
+//           nir_bytes,
+//           (unsigned long)g_assigned_id);
+
+//       if (prefix_len > 0 && prefix_len < 116)
+//         {
+//           size_t avail = 116 - (size_t)prefix_len;
+//           size_t slen  = strlen(seq_chars);
+//           const char *seq_ptr = (slen > avail)
+//                               ? (seq_chars + (slen - avail))
+//                               : seq_chars;
+//           strncat(full_report, seq_ptr, avail);
+//         }
+
+//       build_128b_report_packet(full_report);
+//     }
+
+//   sleep(10);
+
+//   cam_log("\n================ DUAL CAMERA MSN2 DONE ================\n");
+//   return 0;
+// } working code but issue in one of the camera board due to size of NIR used in pinhole vs default lens
 #include <nuttx/config.h>
 #include <stdio.h>
 #include <stdarg.h>
@@ -1365,25 +5579,25 @@
 #include <termios.h>
 #include <pthread.h>
 #include <poll.h>
+#include <time.h>
 #include <nuttx/arch.h>
 #include "ring_buffer.h"
 #include <arch/board/board.h>
 #include "stm32_gpio.h"
 
-extern int stm32_configgpio(uint32_t cfgset);
-extern void stm32_gpiowrite(uint32_t pinset, bool value);
-extern bool stm32_gpioread(uint32_t pinset);
+#define CMD_HANDSHAKE   0x01
+#define CMD_CAPTURE     0x02
+#define CMD_FETCH       0x03
+#define CMD_ERASE       0x04
+#define CMD_CAPTURE_VGA 0x05
+#define ACK_BYTE        0xAA
 
-#define CMD_HANDSHAKE 0x01
-#define CMD_CAPTURE   0x02
-#define ACK_BYTE      0xAA
-
-#define IMG_BUF_SIZE  (16000u)
-#define META_BUF_SIZE (128u)
+#define MAX_IMG_SIZE    (65535u)
+#define META_BUF_SIZE   (128u)
 
 #define HANDSHAKE_TRIES 5
 #define HANDSHAKE_POLLS 20
-#define ACK_POLLS       300
+#define ACK_POLLS       500
 #define ACK_POLL_US     10000
 #define SIZE_POLLS      300
 #define SIZE_POLL_US    10000
@@ -1392,10 +5606,22 @@ typedef struct
 {
   int camera_id;
   const char *uart_dev;
-  uint8_t *image_buf;
   char meta_buf[META_BUF_SIZE];
+  uint32_t reported_last_id;
   bool capture_ok;
 } camera_ctx_t;
+
+extern void build_128b_report_packet(const char *text);
+extern volatile uint32_t g_fetch_pair_id;
+extern volatile bool     g_erase_all_flag;
+extern volatile bool     g_vga_mode;
+extern volatile bool     g_cam1_done_by_hello;
+
+static char   g_raw_rgb_report[256];
+static size_t g_raw_rgb_report_len = 0;
+
+static uint32_t g_rgb_last_id = 0;
+static uint32_t g_assigned_id = 0;
 
 static void cam_log(const char *fmt, ...)
 {
@@ -1429,6 +5655,27 @@ static void uart_write_byte(int fd, uint8_t v)
   if (fd >= 0)
     {
       write(fd, &v, 1);
+    }
+}
+
+static void uart_write_bytes(int fd, const uint8_t *buf, size_t len)
+{
+  if (fd < 0)
+    {
+      return;
+    }
+  size_t sent = 0;
+  while (sent < len)
+    {
+      ssize_t n = write(fd, buf + sent, len - sent);
+      if (n > 0)
+        {
+          sent += (size_t)n;
+        }
+      else
+        {
+          usleep(1000);
+        }
     }
 }
 
@@ -1526,11 +5773,10 @@ static void uart_configure(int id, int fd)
   cam_log("[CAM %d][UART] Configured 115200 8N1 non-blocking\n", id);
 }
 
-static int uart_handshake(int id, int fd)
+static int uart_handshake(int id, int fd, uint32_t *out_last_id)
 {
   uint8_t rx;
 
-  /* Flush ONLY once before starting handshake attempts */
   uart_flush(fd);
 
   for (int attempt = 0; attempt < HANDSHAKE_TRIES; attempt++)
@@ -1542,11 +5788,30 @@ static int uart_handshake(int id, int fd)
         {
           if (uart_read_byte(fd, &rx, 1, 0) == 0 && rx == ACK_BYTE)
             {
-              uart_flush(fd);
-              cam_log("[CAM %d][UART] HANDSHAKE OK\n", id);
-              return 0;
+              if (id == 1)
+                {
+                  uint8_t id_bytes[4] = {0};
+                  if (uart_read_exact(id, fd, id_bytes, 4, 50, 10000) == 0)
+                    {
+                      *out_last_id = (uint32_t)id_bytes[0]
+                                   | ((uint32_t)id_bytes[1] << 8)
+                                   | ((uint32_t)id_bytes[2] << 16)
+                                   | ((uint32_t)id_bytes[3] << 24);
+                      uart_flush(fd);
+                      cam_log("[CAM 1][UART] HANDSHAKE OK (LAST_ID=%lu)\n",
+                              (unsigned long)*out_last_id);
+                      return 0;
+                    }
+                }
+              else
+                {
+                  *out_last_id = 0;
+                  uart_flush(fd);
+                  cam_log("[CAM %d][UART] HANDSHAKE OK\n", id);
+                  return 0;
+                }
             }
-          usleep(100000); /* 100ms * 20 = 2.0s per attempt */
+          usleep(100000);
         }
     }
 
@@ -1554,34 +5819,145 @@ static int uart_handshake(int id, int fd)
   return -1;
 }
 
-static uint8_t g_cam1_img_buf[IMG_BUF_SIZE];
-static uint8_t g_cam2_img_buf[IMG_BUF_SIZE];
-
-static void *camera_worker_thread(void *arg)
+static void read_piggybacked_report(int id, int uart_fd)
 {
-  camera_ctx_t *ctx = (camera_ctx_t *)arg;
-  int id            = ctx->camera_id;
-  int cam_idx       = id - 1;
-  ctx->capture_ok   = false;
+  uint8_t hdr[6] = {0};
+  if (uart_read_exact(id, uart_fd, hdr, 6, SIZE_POLLS, SIZE_POLL_US) < 0)
+    {
+      cam_log("[CAM %d REPORT] No piggybacked report header\n", id);
+      return;
+    }
+
+  uint32_t rep_len  = (uint32_t)hdr[0]
+                    | ((uint32_t)hdr[1] << 8)
+                    | ((uint32_t)hdr[2] << 16)
+                    | ((uint32_t)hdr[3] << 24);
+  uint16_t meta_len = (uint16_t)hdr[4] | ((uint16_t)hdr[5] << 8);
+
+  char meta_buf[32] = {0};
+  if (meta_len == 0 || meta_len >= sizeof(meta_buf))
+    {
+      cam_log("[CAM %d REPORT] Invalid meta_len %u\n", id, meta_len);
+      return;
+    }
+
+  if (uart_read_exact(id, uart_fd, (uint8_t *)meta_buf,
+                      (int)meta_len, SIZE_POLLS, SIZE_POLL_US) < 0)
+    {
+      return;
+    }
+
+  if (rep_len == 0 || rep_len >= sizeof(g_raw_rgb_report) - 1)
+    {
+      cam_log("[CAM %d REPORT] Invalid rep_len %lu\n",
+              id, (unsigned long)rep_len);
+      return;
+    }
+
+  memset(g_raw_rgb_report, 0, sizeof(g_raw_rgb_report));
+  if (uart_read_image_payload(id, uart_fd, (uint8_t *)g_raw_rgb_report,
+                              rep_len, 2000) == 0)
+    {
+      g_raw_rgb_report[rep_len] = '\0';
+      g_raw_rgb_report_len = (size_t)rep_len;
+      cam_log("[CAM %d REPORT] Read RGB Line 1 (%lu B, %s)\n",
+              id, (unsigned long)g_raw_rgb_report_len, meta_buf);
+    }
+}
+
+static void run_camera_session(camera_ctx_t *ctx)
+{
+  int id          = ctx->camera_id;
+  int cam_idx     = id - 1;
+  bool sent_last  = false;
+  ctx->capture_ok = false;
 
   int uart_fd = open(ctx->uart_dev, O_RDWR | O_NOCTTY | O_NONBLOCK);
   if (uart_fd < 0)
     {
       cam_log("[CAM %d] UART open failed (%s): %s\n",
               id, ctx->uart_dev, strerror(errno));
-      return NULL;
+      goto cleanup;
     }
   uart_configure(id, uart_fd);
   uart_flush(uart_fd);
 
-  if (uart_handshake(id, uart_fd) < 0)
+  if (uart_handshake(id, uart_fd, &ctx->reported_last_id) < 0)
     {
       goto cleanup;
     }
 
+  /* Handle 0xCD Remote Flash Erase */
+  if (g_erase_all_flag)
+    {
+      uart_flush(uart_fd);
+      uart_write_byte(uart_fd, CMD_ERASE);
+      cam_log("[CAM %d] CMD_ERASE (0x04) sent — waiting ACK...\n", id);
+
+      uint8_t ack = 0;
+      int got_ack = 0;
+      for (int t = 0; t < ACK_POLLS; t++)
+        {
+          if (uart_read_byte(uart_fd, &ack, 1, 0) == 0 && ack == ACK_BYTE)
+            {
+              got_ack = 1;
+              break;
+            }
+          usleep(ACK_POLL_US);
+        }
+
+      if (got_ack)
+        {
+          ctx->capture_ok = true;
+          cam_log("[CAM %d] Erase complete (ACK OK)\n", id);
+        }
+      else
+        {
+          cam_log("[CAM %d] Erase ACK timeout (last byte 0x%02X)\n", id, ack);
+        }
+      goto cleanup;
+    }
+
+  uint8_t cmd_code = CMD_CAPTURE;
+  uint32_t seq_id  = 0;
+
+  if (g_fetch_pair_id > 0)
+    {
+      cmd_code = CMD_FETCH;
+      seq_id   = g_fetch_pair_id;
+    }
+  else
+    {
+      cmd_code = g_vga_mode ? CMD_CAPTURE_VGA : CMD_CAPTURE;
+
+      if (id == 1)
+        {
+          g_rgb_last_id = ctx->reported_last_id;
+          g_assigned_id = g_rgb_last_id + 1;
+        }
+      else if (g_assigned_id == 0)
+        {
+          g_assigned_id = 1;
+        }
+      seq_id = g_assigned_id;
+    }
+
   uart_flush(uart_fd);
-  uart_write_byte(uart_fd, CMD_CAPTURE);
-  cam_log("[CAM %d] CMD_CAPTURE sent — waiting ACK...\n", id);
+
+  uint8_t cmd_pkt[5] = {
+    cmd_code,
+    (uint8_t)(seq_id & 0xFF),
+    (uint8_t)((seq_id >> 8) & 0xFF),
+    (uint8_t)((seq_id >> 16) & 0xFF),
+    (uint8_t)((seq_id >> 24) & 0xFF)
+  };
+  uart_write_bytes(uart_fd, cmd_pkt, sizeof(cmd_pkt));
+
+  const char *cmd_name = (cmd_code == CMD_FETCH)       ? "CMD_FETCH" :
+                         (cmd_code == CMD_CAPTURE_VGA) ? "CMD_CAPTURE_VGA" :
+                                                         "CMD_CAPTURE";
+  cam_log("[CAM %d] %s (ID=%04lu) sent — waiting ACK...\n",
+          id, cmd_name, (unsigned long)seq_id);
 
   uint8_t ack = 0;
   int got_ack = 0;
@@ -1593,6 +5969,12 @@ static void *camera_worker_thread(void *arg)
             {
               got_ack = 1;
               break;
+            }
+          else if (ack == 0xFF)
+            {
+              cam_log("[CAM %d] File ID=%04lu not found on OpenMV flash (NACK)\n",
+                      id, (unsigned long)seq_id);
+              goto cleanup;
             }
         }
       usleep(ACK_POLL_US);
@@ -1616,8 +5998,9 @@ static void *camera_worker_thread(void *arg)
                       ((uint32_t)sz[3] << 24);
 
   cam_log("[CAM %d] JPEG size = %lu B\n", id, (unsigned long)img_size);
-  if (img_size == 0 || img_size > IMG_BUF_SIZE)
+  if (img_size == 0 || img_size > MAX_IMG_SIZE)
     {
+      cam_log("[CAM %d] Invalid JPEG size %lu B\n", id, (unsigned long)img_size);
       goto cleanup;
     }
 
@@ -1641,17 +6024,7 @@ static void *camera_worker_thread(void *arg)
     }
   cam_log("[CAM %d] meta = \"%s\"\n", id, ctx->meta_buf);
 
-  memset(ctx->image_buf, 0, img_size);
-  if (uart_read_image_payload(id, uart_fd, ctx->image_buf, img_size, 3000) < 0)
-    {
-      goto cleanup;
-    }
-
-  cam_log("[CAM %d] JPEG header: %02X %02X %02X | trailer: %02X %02X\n",
-          id, ctx->image_buf[0], ctx->image_buf[1], ctx->image_buf[2],
-          ctx->image_buf[img_size - 2], ctx->image_buf[img_size - 1]);
-
-  /* Push metadata chunk into ring buffer */
+  /* Push metadata chunk first */
   struct image_chunk_s mc;
   memset(&mc, 0, sizeof(mc));
   memcpy(mc.data, ctx->meta_buf, meta_len);
@@ -1661,106 +6034,204 @@ static void *camera_worker_thread(void *arg)
   mc.is_meta  = 1;
   rb_push(cam_idx, &mc);
 
-  /* Push all JPEG payload chunks into ring buffer */
-  uint32_t total = (img_size + CHUNK_SIZE - 1) / CHUNK_SIZE;
-  for (uint32_t ci = 0; ci < total; ci++)
-    {
-      uint32_t off = ci * CHUNK_SIZE;
-      uint32_t len = img_size - off;
-      if (len > CHUNK_SIZE)
-        {
-          len = CHUNK_SIZE;
-        }
+  /* Stream JPEG payload in CHUNK_SIZE slices directly into ring buffer */
+  uint32_t rem = img_size;
+  uint32_t offset = 0;
+  uint8_t hdr_bytes[3] = {0};
+  uint8_t trl_bytes[2] = {0};
 
+  while (rem > 0)
+    {
+      uint32_t chunk_len = (rem > CHUNK_SIZE) ? CHUNK_SIZE : rem;
       struct image_chunk_s dc;
       memset(&dc, 0, sizeof(dc));
-      memcpy(dc.data, &ctx->image_buf[off], len);
-      dc.len      = (uint16_t)len;
+
+      if (uart_read_image_payload(id, uart_fd, dc.data, chunk_len, 3000) < 0)
+        {
+          goto cleanup;
+        }
+
+      if (offset == 0 && chunk_len >= 3)
+        {
+          hdr_bytes[0] = dc.data[0];
+          hdr_bytes[1] = dc.data[1];
+          hdr_bytes[2] = dc.data[2];
+        }
+
+      if (rem == chunk_len && chunk_len >= 2)
+        {
+          trl_bytes[0] = dc.data[chunk_len - 2];
+          trl_bytes[1] = dc.data[chunk_len - 1];
+        }
+
+      dc.len      = (uint16_t)chunk_len;
       dc.frame_id = (uint16_t)id;
-      dc.is_last  = (ci == total - 1) ? 1 : 0;
+      dc.is_last  = (rem == chunk_len) ? 1 : 0;
       dc.is_meta  = 0;
       rb_push(cam_idx, &dc);
+
+      if (dc.is_last)
+        {
+          sent_last = true;
+        }
+
+      offset += chunk_len;
+      rem    -= chunk_len;
     }
 
+  cam_log("[CAM %d] JPEG header: %02X %02X %02X | trailer: %02X %02X\n",
+          id, hdr_bytes[0], hdr_bytes[1], hdr_bytes[2],
+          trl_bytes[0], trl_bytes[1]);
+
   ctx->capture_ok = true;
-  cam_log("[CAM %d] Stored %lu bytes in ring buffer — READY\n",
+  cam_log("[CAM %d] Streamed %lu bytes into ring buffer — READY\n",
           id, (unsigned long)img_size);
 
+  if (id == 1 && g_fetch_pair_id == 0)
+    {
+      read_piggybacked_report(id, uart_fd);
+    }
+
 cleanup:
+  if (!g_erase_all_flag && !sent_last)
+    {
+      struct image_chunk_s end_c;
+      memset(&end_c, 0, sizeof(end_c));
+      end_c.len      = 0;
+      end_c.frame_id = (uint16_t)id;
+      end_c.is_last  = 1;
+      end_c.is_meta  = 0;
+      rb_push(cam_idx, &end_c);
+    }
+
   if (uart_fd >= 0)
     {
       close(uart_fd);
     }
-  return NULL;
 }
 
 int camera_MSN2_main(int argc, char *argv[])
 {
-  cam_log("\n================ DUAL CAMERA MSN2 START ================\n");
+  (void)argc;
+  (void)argv;
 
-  // if (stm32_configgpio(GPIO_5V_OCP_EN) < 0)
-  //   {
-  //     return -1;
-  //   }
-
-  // // /* Clean 500ms power-off reset for both OpenMV modules */
-  // stm32_gpiowrite(GPIO_5V_OCP_EN, false);
-  // usleep(500000);
-  // stm32_gpiowrite(GPIO_5V_OCP_EN, true);
-  // usleep(50000);
-
-  // for (int sec = 6; sec > 0; sec--)
-  //   {
-  //     cam_log("[5V POWER] Starting handshake in %d s...\n", sec);
-  //     sleep(1);
-  //   }
+  if (g_erase_all_flag)
+    {
+      cam_log("\n================ DUAL CAMERA MSN2 ERASE ================\n");
+    }
+  else if (g_fetch_pair_id > 0)
+    {
+      cam_log("\n============ DUAL CAMERA MSN2 FETCH (ID=%04lu) ============\n",
+              (unsigned long)g_fetch_pair_id);
+    }
+  else if (g_vga_mode)
+    {
+      cam_log("\n============== DUAL CAMERA MSN2 VGA START ==============\n");
+    }
+  else
+    {
+      cam_log("\n================ DUAL CAMERA MSN2 START ================\n");
+    }
 
   camera_ctx_t cam1_ctx = {
     .camera_id  = 1,
     .uart_dev   = "/dev/ttyS1",
-    .image_buf  = g_cam1_img_buf,
     .capture_ok = false
   };
 
   camera_ctx_t cam2_ctx = {
     .camera_id  = 2,
     .uart_dev   = "/dev/ttyS4",
-    .image_buf  = g_cam2_img_buf,
     .capture_ok = false
   };
 
-  pthread_t thread1, thread2;
-  pthread_attr_t attr;
-  pthread_attr_init(&attr);
-  pthread_attr_setstacksize(&attr, 4096);
+  g_rgb_last_id = 0;
+  g_assigned_id = 0;
 
-  /* Spawn BOTH threads at T=6s so neither OpenMV module idles out;
-   * 8192-byte RX buffers + poll() prevent any UART overrun.
-   */
-  int ret1 = pthread_create(&thread1, &attr, camera_worker_thread, &cam1_ctx);
-  int ret2 = pthread_create(&thread2, &attr, camera_worker_thread, &cam2_ctx);
-  pthread_attr_destroy(&attr);
+  /* 1. Run Camera 1 (RGB) first */
+  run_camera_session(&cam1_ctx);
 
-  if (ret1 == 0)
+  /* Wait for hello_main to drain & forward CAM 1 before starting CAM 2 UART stream */
+  if (!g_erase_all_flag)
     {
-      pthread_join(thread1, NULL);
-    }
-  else
-    {
-      cam_log("[MAIN] Failed to spawn Camera 1 thread: %d\n", ret1);
+      while (!g_cam1_done_by_hello)
+        {
+          usleep(10000);
+        }
     }
 
-  if (ret2 == 0)
+  /* 2. Run Camera 2 (NIR) now that hello_main is ready to drain ring buffer 1 */
+  run_camera_session(&cam2_ctx);
+
+  if (g_erase_all_flag)
     {
-      pthread_join(thread2, NULL);
-    }
-  else
-    {
-      cam_log("[MAIN] Failed to spawn Camera 2 thread: %d\n", ret2);
+      if (cam1_ctx.capture_ok && cam2_ctx.capture_ok)
+        {
+          g_raw_rgb_report[0]  = '\0';
+          g_raw_rgb_report_len = 0;
+          build_128b_report_packet("b:0/0c:0/0d:0/0o:0/0u:0/0n:0/0\n0");
+          cam_log("[MAIN] Both cameras erased — cached report reset.\n");
+        }
+      else
+        {
+          cam_log("[MAIN] Warning: erase incomplete (CAM1=%d, CAM2=%d)\n",
+                  cam1_ctx.capture_ok, cam2_ctx.capture_ok);
+        }
+
+      cam_log("\n================ DUAL CAMERA MSN2 DONE ================\n");
+      return 0;
     }
 
-  /* Give Hello subscriber time to finish printing CAM 1 and CAM 2 hex dumps */
-  sleep(10);
+  if (g_fetch_pair_id == 0 && cam1_ctx.capture_ok && cam2_ctx.capture_ok)
+    {
+      int nir_cnt = 0;
+      unsigned long nir_bytes = 0;
+      const char *p_ntot = strstr(cam2_ctx.meta_buf, "_NTOT:");
+      if (p_ntot != NULL)
+        {
+          sscanf(p_ntot + 6, "%d/%luB", &nir_cnt, &nir_bytes);
+        }
+
+      while (g_raw_rgb_report_len > 0 &&
+             (g_raw_rgb_report[g_raw_rgb_report_len - 1] == '\n' ||
+              g_raw_rgb_report[g_raw_rgb_report_len - 1] == '\r'))
+        {
+          g_raw_rgb_report[--g_raw_rgb_report_len] = '\0';
+        }
+
+      char seq_chars[256] = "";
+      char *sep = strchr(g_raw_rgb_report, '|');
+      if (sep != NULL)
+        {
+          *sep = '\0';
+          strncpy(seq_chars, sep + 1, sizeof(seq_chars) - 1);
+          seq_chars[sizeof(seq_chars) - 1] = '\0';
+        }
+
+      char full_report[256] = {0};
+      int prefix_len = snprintf(
+          full_report,
+          sizeof(full_report),
+          "%sn:%d/%lu\n%lu",
+          g_raw_rgb_report,
+          nir_cnt,
+          nir_bytes,
+          (unsigned long)g_assigned_id);
+
+      if (prefix_len > 0 && prefix_len < 116)
+        {
+          size_t avail = 116 - (size_t)prefix_len;
+          size_t slen  = strlen(seq_chars);
+          const char *seq_ptr = (slen > avail)
+                              ? (seq_chars + (slen - avail))
+                              : seq_chars;
+          strncat(full_report, seq_ptr, avail);
+        }
+
+      build_128b_report_packet(full_report);
+    }
+
+  sleep(1);
 
   cam_log("\n================ DUAL CAMERA MSN2 DONE ================\n");
   return 0;
