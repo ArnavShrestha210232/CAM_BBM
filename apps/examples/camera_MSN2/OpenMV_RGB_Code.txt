@@ -1,38 +1,198 @@
-import sensor, image, time, struct, pyb, ml
+import sensor, image, time, struct, pyb, ml, os
 from pyb import UART
 
-# led_green = pyb.LED(2)
-# led_blue  = pyb.LED(3)
+uart_f4  = UART(4, 115200, timeout=1000, timeout_char=1000)
+uart_dbg = UART(2, 115200, timeout=1000, timeout_char=1000)
 
-# for _ in range(3):
-#     led_green.on()
-#     time.sleep_ms(150)
-#     led_green.off()
-#     time.sleep_ms(150)
-
-uart_f4  = UART(4, 115200, timeout_char=1000)
-uart_dbg = UART(2, 115200, timeout_char=1000)
-
-CMD_HANDSHAKE = 0x01
-CMD_CAPTURE   = 0x02
-ACK_BYTE      = b'\xAA'
-CAM_TAG       = "RGB"
+CMD_HANDSHAKE   = 0x01
+CMD_CAPTURE     = 0x02
+CMD_FETCH       = 0x03
+CMD_ERASE       = 0x04
+CMD_CAPTURE_VGA = 0x05
+ACK_BYTE        = b'\xAA'
+CAM_TAG         = "RGB"
 
 labels = ["blurry", "clear", "cloudy", "overexposed", "underexposed"]
-MODEL_PATH = "image_quality_classifier_openmv.tflite"
+CLASS_CODES = {
+    "blurry":       "blur",
+    "clear":        "clea",
+    "cloudy":       "clou",
+    "overexposed":  "over",
+    "underexposed": "unde",
+}
+FOLDER_CODES = {
+    "blurry":       "b",
+    "clear":        "c",
+    "cloudy":       "d",
+    "overexposed":  "o",
+    "underexposed": "u",
+}
+MODEL_PATH  = "image_quality_classifier_openmv.tflite"
+REPORT_FILE = "storage_report.txt"
+
+cur_framesize = sensor.QVGA
+
+
+def ensure_framesize(target_fs):
+    global cur_framesize
+    if cur_framesize != target_fs:
+        sensor.set_framesize(target_fs)
+        sensor.skip_frames(n=2)
+        cur_framesize = target_fs
+
+
+def read_exact_uart(uart, n, timeout_ms=1000):
+    buf = bytearray()
+    start = time.ticks_ms()
+    while len(buf) < n:
+        if uart.any():
+            chunk = uart.read(n - len(buf))
+            if chunk:
+                buf.extend(chunk)
+        else:
+            if time.ticks_diff(time.ticks_ms(), start) > timeout_ms:
+                return None
+            time.sleep_ms(1)
+    return bytes(buf)
+
+
+def extract_id_from_filename(fname):
+    if fname.startswith("RGB_") and len(fname) >= 8 and fname[4:8].isdigit():
+        return int(fname[4:8])
+    if len(fname) >= 4 and fname[:4].isdigit():
+        return int(fname[:4])
+    return None
+
+
+def get_last_id_from_flash():
+    max_id = 0
+    for lbl in labels:
+        try:
+            for fname in os.listdir(lbl):
+                if fname.endswith(".jpg"):
+                    fid = extract_id_from_filename(fname)
+                    if fid is not None and fid > max_id:
+                        max_id = fid
+        except OSError:
+            pass
+
+    if max_id > 0:
+        try:
+            with open(REPORT_FILE, "r") as f:
+                for line in f:
+                    if line.startswith("LAST_ID:"):
+                        val = line.split(":", 1)[1].strip()
+                        if val.isdigit() and int(val) > max_id:
+                            max_id = int(val)
+        except OSError:
+            pass
+    return max_id
+
+
+def find_rgb_file(seq_id):
+    target = "RGB_{:04d}.jpg".format(seq_id)
+    for lbl in labels:
+        path = "{}/{}".format(lbl, target)
+        try:
+            os.stat(path)
+            return lbl, path
+        except OSError:
+            pass
+    return None, None
+
+
+def save_to_class_folder(seq_id, predicted_class, jpeg_bytes):
+    try:
+        os.mkdir(predicted_class)
+    except OSError:
+        pass
+
+    filepath = "{}/RGB_{:04d}.jpg".format(predicted_class, seq_id)
+    with open(filepath, "wb") as f:
+        f.write(jpeg_bytes)
+    os.sync()
+    return filepath
+
+
+def erase_all_rgb_images():
+    deleted = 0
+    for folder in labels + ["."]:
+        try:
+            for fname in os.listdir(folder):
+                if fname.endswith(".jpg") or fname == REPORT_FILE:
+                    fpath = fname if folder == "." else "{}/{}".format(folder, fname)
+                    os.remove(fpath)
+                    if fname.endswith(".jpg"):
+                        deleted += 1
+        except OSError:
+            pass
+    os.sync()
+    return deleted
+
+
+def update_storage_report(last_seq_id):
+    parts = []
+    id_map = {}
+
+    for lbl in labels:
+        cnt = 0
+        tot_b = 0
+        code1 = FOLDER_CODES[lbl]
+        try:
+            for fname in os.listdir(lbl):
+                if fname.endswith(".jpg"):
+                    cnt += 1
+                    tot_b += os.stat("{}/{}".format(lbl, fname))[6]
+                    fid = extract_id_from_filename(fname)
+                    if fid is not None:
+                        id_map[fid] = code1
+        except OSError:
+            pass
+        parts.append("{}:{}/{}".format(code1, cnt, tot_b))
+
+    seq_chars = "".join(id_map.get(i, "?") for i in sorted(id_map.keys()))
+    line1 = "".join(parts)
+
+    with open(REPORT_FILE, "w") as f:
+        f.write("LAST_ID: {:04d}\n{}\n{}\n".format(last_seq_id, line1, seq_chars))
+    os.sync()
+
+
+def build_compact_report():
+    parts = []
+    id_map = {}
+
+    for lbl in labels:
+        cnt = 0
+        tot_b = 0
+        code1 = FOLDER_CODES[lbl]
+        try:
+            for fname in os.listdir(lbl):
+                if fname.endswith(".jpg"):
+                    cnt += 1
+                    tot_b += os.stat("{}/{}".format(lbl, fname))[6]
+                    fid = extract_id_from_filename(fname)
+                    if fid is not None:
+                        id_map[fid] = code1
+        except OSError:
+            pass
+        parts.append("{}:{}/{}".format(code1, cnt, tot_b))
+
+    seq_chars = "".join(id_map.get(i, "?") for i in sorted(id_map.keys()))
+    line1 = "".join(parts)
+    return ("{}|{}\n".format(line1, seq_chars)).encode("utf-8")
+
 
 sensor.reset()
 sensor.set_pixformat(sensor.RGB565)
 sensor.set_framesize(sensor.QVGA)
-sensor.skip_frames(time=2000)
+sensor.skip_frames(time=1000)
 
 model = ml.Model(MODEL_PATH, load_to_fb=True)
 
-# Clear any startup noise on UART(4)
 while uart_f4.any():
     uart_f4.read()
 
-# led_green.on()
 uart_dbg.write("\r\n[RGB H7] Ready on UART(4).\r\n")
 
 while True:
@@ -44,46 +204,93 @@ while True:
         b = cmd[0]
 
         if b == CMD_HANDSHAKE:
-            # Drain any duplicate 0x01 retry bytes before sending single ACK
             while uart_f4.any():
                 uart_f4.read()
-            # led_blue.toggle()
-            uart_f4.write(ACK_BYTE)
-            uart_dbg.write("[RGB UART4] Handshake OK\r\n")
+            last_id = get_last_id_from_flash()
+            uart_f4.write(ACK_BYTE + struct.pack("<I", last_id))
+            uart_dbg.write("[RGB UART4] Handshake OK (LAST_ID={})\r\n".format(last_id))
 
-        elif b == CMD_CAPTURE:
-            # led_blue.on()
+        elif b == CMD_CAPTURE or b == CMD_CAPTURE_VGA:
+            id_bytes = read_exact_uart(uart_f4, 4, timeout_ms=1000)
+            if not id_bytes:
+                uart_dbg.write("[RGB ERR] Missing 4-byte seq_id\r\n")
+                continue
+
+            seq_id = struct.unpack("<I", id_bytes)[0]
             uart_f4.write(ACK_BYTE)
 
-            # Capture uncompressed RGB565 frame first so ml.Model can run on it
+            is_vga = (b == CMD_CAPTURE_VGA)
+            ensure_framesize(sensor.VGA if is_vga else sensor.QVGA)
+            max_bytes = 32000 if is_vga else 15500
+            res_tag = "VGA" if is_vga else "QVGA"
+
             raw_img = sensor.snapshot()
             predictions = model.predict([raw_img])[0].flatten().tolist()
             best_index = predictions.index(max(predictions))
             predicted_class = labels[best_index]
             confidence = predictions[best_index] * 100.0
+            code4 = CLASS_CODES.get(predicted_class, "unkn")
 
-            uart_dbg.write("[AI] {} ({:.2f}%)\r\n".format(predicted_class, confidence))
-
-            # Compress the same frame to JPEG (keep quality fallback loop intact)
             quality = 60
             img = raw_img.compress(quality=quality)
             payload = bytes(img.bytearray())
-            while len(payload) > 15500 and quality > 20:
+            while len(payload) > max_bytes and quality > 20:
                 quality -= 10
                 img = raw_img.compress(quality=quality)
                 payload = bytes(img.bytearray())
 
-            img_size = len(payload)
-            meta = "{}_QVGA_Q{}_AI:{}_{:.1f}%".format(
-                CAM_TAG, quality, predicted_class, confidence
-            ).encode("utf-8")
-            meta_len = len(meta)
+            save_note = ""
+            try:
+                saved_path = save_to_class_folder(seq_id, predicted_class, payload)
+                update_storage_report(seq_id)
+                save_note = "_SAVED:{}".format(saved_path)
+            except Exception as e:
+                save_note = "_SAVE_ERR:{}".format(e)
 
-            header = struct.pack("<IH", img_size, meta_len) + meta
+            img_size = len(payload)
+            meta = "{}_ID:{:04d}_CLS:{}_{}_Q{}_AI:{}_{:.1f}%{}".format(
+                CAM_TAG, seq_id, code4, res_tag, quality, predicted_class, confidence, save_note
+            ).encode("utf-8")
+            header = struct.pack("<IH", img_size, len(meta)) + meta
             uart_f4.write(header)
             uart_f4.write(payload)
 
-            # led_blue.off()
-            uart_dbg.write("[RGB CAPTURE] Sent {} B JPEG | AI: {} ({:.1f}%)\r\n".format(
-                img_size, predicted_class, confidence
+            report_bytes = build_compact_report()
+            rep_meta = b"REPORT_TXT"
+            rep_header = struct.pack("<IH", len(report_bytes), len(rep_meta)) + rep_meta
+            uart_f4.write(rep_header)
+            uart_f4.write(report_bytes)
+
+            uart_dbg.write("[RGB {}] RGB_{:04d}.jpg -> {}/ ({} B)\r\n".format(
+                res_tag, seq_id, predicted_class, img_size
             ))
+
+        elif b == CMD_FETCH:
+            id_bytes = read_exact_uart(uart_f4, 4, timeout_ms=1000)
+            if not id_bytes:
+                uart_dbg.write("[RGB FETCH ERR] Missing 4-byte seq_id\r\n")
+                continue
+
+            seq_id = struct.unpack("<I", id_bytes)[0]
+            lbl, path = find_rgb_file(seq_id)
+            if not path:
+                uart_dbg.write("[RGB FETCH ERR] RGB_{:04d}.jpg not found\r\n".format(seq_id))
+                uart_f4.write(b'\xFF')
+                continue
+
+            uart_f4.write(ACK_BYTE)
+            with open(path, "rb") as f:
+                payload = f.read()
+
+            meta = "RGB_FLASH_ID:{:04d}_CLS:{}_FILE:{}".format(
+                seq_id, CLASS_CODES.get(lbl, "unkn"), path
+            ).encode("utf-8")
+            uart_f4.write(struct.pack("<IH", len(payload), len(meta)) + meta)
+            uart_f4.write(payload)
+
+            uart_dbg.write("[RGB FETCH] Sent {} ({} B)\r\n".format(path, len(payload)))
+
+        elif b == CMD_ERASE:
+            count = erase_all_rgb_images()
+            uart_f4.write(ACK_BYTE)
+            uart_dbg.write("[RGB ERASE] Deleted {} images and reset report\r\n".format(count))
