@@ -2565,10 +2565,10 @@ static int read_exact_timeout(int fd, uint8_t *buf, size_t len, int timeout_ms)
 /* Called when 0xCB arrives on MSN_BUS (5V camera rail PB4 stays OFF) */
 static void handle_report_request_low_power(int uart4_fd, int usart6_fd)
 {
+    const char *ack = "LOG_OK\n";
     printf("[LAUNCHER] 0xCB -> Serving %uB report (5V OFF)\n",
            (unsigned)g_cached_report_len);
     fflush(stdout);
-
     write_all_uart(uart4_fd, (const char *)g_cached_report, g_cached_report_len);
     write_all_uart(usart6_fd, (const char *)g_cached_report, g_cached_report_len);
 }
@@ -2689,8 +2689,16 @@ static int wait_for_trigger_cmd(void)
                             fflush(stdout);
                             return 0;
                         }
-                        else if (rx == REPORT_CMD_BYTE)
+                        // else if (rx == REPORT_CMD_BYTE)
+                        // {
+                        //     handle_report_request_low_power(fd4, fd6);
+                        // }
+                       else if (rx == REPORT_CMD_BYTE)
                         {
+                            const char *ack = "LOG_OK\n";
+                            write(pfds[i].fd, ack, strlen(ack));
+                            tcdrain(pfds[i].fd);
+
                             handle_report_request_low_power(fd4, fd6);
                         }
                     }
@@ -2714,6 +2722,11 @@ int launcher_main(int argc, char *argv[])
 
     (void)argc;
     (void)argv;
+
+    printf("\n========================================\n");
+    printf("\n     Welcome to the S2S-2 CAM BOARD    \n");
+    printf("\n========================================\n");
+    fflush(stdout);
 
     char *camera_argv[] = {
         "camera_MSN2",
